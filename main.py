@@ -3706,12 +3706,15 @@ class BrainApiClient:
         
         try:
             # todo: ra_failed_count 是否为0
-            payload = {
-                "color": color,
-                "name": name,
-                "tags": tags if tags is not None else [],
-                "regular": {"description": descriptions}
-            }
+            payload = {}
+            if color is not None:
+                payload["color"] = color
+            if name is not None:
+                payload["name"] = name
+            if tags is not None:
+                payload["tags"] = tags
+            if descriptions is not None and descriptions != "None":
+                payload["regular"] = {"description": descriptions}
             if selection_description is not None:
                 payload["selection"] = {"description": selection_description}
             if combo_description is not None:
@@ -4253,6 +4256,7 @@ def _slim_checks(checks):
         name = c.get("name")
         res = c.get("result")
         val = c.get("value")
+        is_ra_failure = name in _RA_CHECK_NAMES and _ra_bad(res)
         if name == "MATCHES_PYRAMID":
             pyramids = {"effective": c.get("effective"),
                         "list": [{"name": p.get("name"), "multiplier": p.get("multiplier")}
@@ -4264,14 +4268,18 @@ def _slim_checks(checks):
             if c.get("year") is not None:
                 extracted["two_year_ladder_window"] = c.get("year")
         # --- RA / PPA failure counting (verbatim port of background.js getAlphaCheckStates) ---
-        if name in _RA_CHECK_NAMES and _ra_bad(res):
+        if is_ra_failure:
             failed_ra += 1
             ra_failed_names.append(name)
         if (name in _PPA_CHECK_NAMES and _ra_bad(res)) or (name == "LOW_SHARPE" and isinstance(val, (int, float)) and val < 1):
             failed_ppa += 1
             ppa_failed_names.append(name)
         # --- buckets ---
-        if res == "FAIL":
+        # BRAIN can serialize RA-gate failures (notably GLB EMEA/APAC Sharpe)
+        # as WARNING even though the platform FULL results page displays them
+        # under FAIL.  Match the official Failed-RA rule before the raw-result
+        # presentation bucket so compact responses do not claim a false pass.
+        if is_ra_failure or res == "FAIL":
             out["fail"].append({k: c.get(k) for k in ("name", "value", "limit", "year", "message", "date")
                                 if c.get(k) is not None})
         elif res == "WARNING":
@@ -5480,7 +5488,7 @@ async def compute_mutual_correlation(
 @mcp.tool()
 async def set_alpha_properties(alpha_id: str, name: Optional[str] = None, 
                                color: Optional[str] = None, tags: Optional[List[str]] = None,
-                               descriptions: str = "None",
+                               descriptions: Optional[str] = None,
                                selection_description: Optional[str] = None,
                                combo_description: Optional[str] = None) -> Dict[str, Any]:
     """
@@ -6119,7 +6127,8 @@ async def _wait_for_multisimulation_completion(location: str, expected_children:
 def _build_multisim_payload(alpha_expressions, simulation_type, instrument_type, region, universe,
                             delay, decay, neutralization, truncation, test_period,
                             unit_handling, nan_handling, language, lookback,
-                            visualization, pasteurization, max_trade):
+                            visualization, pasteurization, max_trade,
+                            simulation_mode="FULL"):
     if str(max_trade).upper() != "ON":
         raise ValueError("MaxTrade is a permanent research invariant and must be ON")
     max_trade = "ON"
@@ -6128,6 +6137,11 @@ def _build_multisim_payload(alpha_expressions, simulation_type, instrument_type,
         raise ValueError("simulation_type must be REGULAR or REGION_AGNOSTIC")
     if str(region).upper() == "ALL" and normalized_type != "REGION_AGNOSTIC":
         raise ValueError("Region ALL requires simulation_type=REGION_AGNOSTIC")
+    normalized_simulation_mode = str(simulation_mode).upper()
+    if normalized_simulation_mode not in {"QUICK", "FULL"}:
+        raise ValueError("simulation_mode must be QUICK or FULL")
+    if normalized_simulation_mode == "QUICK":
+        visualization = False
     normalized_language = language.upper()
     payload = []
     for alpha_expr in alpha_expressions:
@@ -6142,6 +6156,7 @@ def _build_multisim_payload(alpha_expressions, simulation_type, instrument_type,
             'pasteurization': pasteurization,
             'language': normalized_language,
             'visualization': visualization,
+            'simulationMode': normalized_simulation_mode,
             'testPeriod': test_period,
             'maxTrade': max_trade
         }
@@ -6173,7 +6188,8 @@ async def submit_multi_simulation(
     lookback: Optional[int] = None,
     visualization: bool = False,
     pasteurization: str = "ON",
-    max_trade: str = "ON"
+    max_trade: str = "ON",
+    simulation_mode: str = "FULL"
 ) -> Dict[str, Any]:
     """Stage 1/3: submit a multisimulation and return IMMEDIATELY (seconds).
 
@@ -6191,7 +6207,8 @@ async def submit_multi_simulation(
         payload = _build_multisim_payload(
             alpha_expressions, simulation_type, instrument_type, region, universe, delay, decay,
             neutralization, truncation, test_period, unit_handling, nan_handling,
-            language, lookback, visualization, pasteurization, max_trade)
+            language, lookback, visualization, pasteurization, max_trade,
+            simulation_mode)
         response = await brain_client._request(
             'POST', f"{brain_client.base_url}/simulations", json=payload)
         if response.status_code == 429:

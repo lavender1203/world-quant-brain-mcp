@@ -1561,6 +1561,7 @@ def command_ingest(args: argparse.Namespace) -> None:
         "dataset_id": dataset_id,
         "mcp_fields": mcp_fields,
         "labs_metrics": labs.get("labs_metrics", {}),
+        "economic_time_semantics": labs.get("economic_time_semantics", {}),
         "field_classification": labs.get("field_classification", {}),
         "correlation_pruning": labs.get("correlation_pruning", {}),
         "accepted_mechanisms": labs.get("accepted_mechanisms", []),
@@ -1699,6 +1700,47 @@ def command_screen_os_clues(args: argparse.Namespace) -> None:
 
 def command_emit_labs_script(args: argparse.Namespace) -> None:
     output = Path(args.output)
+    if getattr(args, "format", "admission") == "admission":
+        if not getattr(args, "request_json", None):
+            raise ValueError("Admission requires --request-json in labs-admission/v2 format")
+        if args.fields or getattr(args, "semantics_json", None) or getattr(args, "count_breadth", False):
+            raise ValueError("Admission accepts the fixed request JSON only; no custom diagnostic arguments")
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("labs_admission", Path(__file__).with_name("labs_admission.py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        print(module.emit(module.load(args.request_json), output))
+        return
+    if getattr(args, "format", "compact") == "compact":
+        if not 1 <= len(args.fields) <= 5 or len(set(args.fields)) != len(args.fields):
+            raise ValueError("One-page Labs script requires one to five distinct MATRIX fields")
+        if getattr(args, "count_breadth", False) and len(args.fields) != 2:
+            raise ValueError("Count breadth requires exactly two comparable fields")
+        config = {
+            "dataset": args.dataset_id, "fields": args.fields,
+            "region": args.region, "universe": args.universe, "delay": args.delay,
+            "start": getattr(args, "start", None), "end": getattr(args, "end", None),
+            "mask": getattr(args, "mask_field", None) or args.universe.lower(),
+            "count_breadth": getattr(args, "count_breadth", False),
+            "output": args.labs_output,
+        }
+        semantics_path = getattr(args, "semantics_json", None)
+        if semantics_path:
+            semantics = json.loads(Path(semantics_path).read_text(encoding="utf-8-sig"))
+            if not isinstance(semantics, dict) or not isinstance(semantics.get("fields", {}), dict):
+                raise ValueError("--semantics-json requires an object with a fields mapping")
+            if set(semantics.get("fields", {})) - set(args.fields):
+                raise ValueError("Semantics contains fields outside this batch")
+            config["semantics"] = semantics
+        template = Path(__file__).with_name("labs_compact_template.py").read_text(encoding="utf-8")
+        script = template.replace("# __CONFIG__", "CONFIG = " + repr(config))
+        compile(script, str(output), "exec")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(script, encoding="utf-8")
+        print(output)
+        return
+    if getattr(args, "semantics_json", None):
+        raise ValueError("--semantics-json currently requires --format compact")
     fields_repr = repr(args.fields)
     body = Path(__file__).read_text()
     body = body.rsplit('if __name__ == "__main__":\n    main()\n', 1)[0].rstrip()
@@ -1864,6 +1906,18 @@ def write_markdown(path: Path, artifact: dict[str, Any]) -> None:
     ])
     for field, cls in artifact.get("field_classification", {}).items():
         lines.append(f"- `{field}`: `{cls}`")
+    semantics = artifact.get("economic_time_semantics", {})
+    if semantics:
+        lines.extend(["", "## Economic and Time Semantics", "", str(semantics.get("rule", ""))])
+        for field, record in semantics.get("fields", {}).items():
+            lines.extend(["", f"### {field}"])
+            for group in ("economic", "time"):
+                for key, claim in record.get(group, {}).items():
+                    lines.append(f"- {group}.{key}: `{claim.get('value')}` ({claim.get('status')}); source: {claim.get('source') or 'unknown'}")
+            if record.get("domain_audit"):
+                lines.append("- Observed representation/domain audit: " + json.dumps(record["domain_audit"], ensure_ascii=False))
+            lines.append("- Observed clock: " + json.dumps(record.get("observed_clock", {}), ensure_ascii=False))
+            lines.append("- Not established by panel observations: " + "; ".join(record.get("not_established_by_observations", [])))
     lines.extend(["", "## Accepted / Diagnostic Mechanisms"])
     for rec in artifact.get("accepted_mechanisms", []):
         lines.append(f"- `{rec.get('field')}`: `{rec.get('decision')}` via `{rec.get('extractor_family')}` - {rec.get('reason')}")
@@ -1968,7 +2022,16 @@ def build_parser() -> argparse.ArgumentParser:
     add_common(emit)
     emit.add_argument("--output", required=True)
     emit.add_argument("--labs-output", default="labs_data_analysis_output.json")
-    emit.add_argument("fields", nargs="+")
+    emit.add_argument("--format", choices=["admission", "compact", "full"], default="admission",
+                      help="admission: fixed MATRIX/VECTOR four-part gate; compact/full: historical modes")
+    emit.add_argument("--request-json", help="Validated labs-admission/v2 request; required for admission")
+    emit.add_argument("--start", help="Inclusive input start date, YYYY-MM-DD")
+    emit.add_argument("--end", help="Inclusive input end date, YYYY-MM-DD")
+    emit.add_argument("--mask-field", help="Dated binary universe field; defaults to lower-case universe")
+    emit.add_argument("--semantics-json", help="Local sourced economic/time claims for this batch; unknown by default")
+    emit.add_argument("--count-breadth", action="store_true",
+                      help="Include normalized breadth and fixed lags for a comparable nonnegative count pair")
+    emit.add_argument("fields", nargs="*")
     emit.set_defaults(func=command_emit_labs_script)
 
     notebook_exec = sub.add_parser(
