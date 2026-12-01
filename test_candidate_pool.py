@@ -30,6 +30,14 @@ def c(a, b):
     if a == b: return 1.0
     return CORR.get((a, b)) or CORR.get((b, a)) or 0.0
 
+# These scenarios exercise behaviour once production correlation is known, so they
+# ask for it. Admission without the measurement is covered in test_alpha_audit.py.
+_add_candidate = cp.add_candidate
+async def _add_measured(*args, **kwargs):
+    kwargs.setdefault("refresh_prod", True)
+    return await _add_candidate(*args, **kwargs)
+cp.add_candidate = _add_measured
+
 class FakeClient:
     def __init__(self): self.prod_calls = 0
     async def get_alpha_details(self, aid):
@@ -565,6 +573,12 @@ async def main():
               forced)
         check("D: prod and power-pool caches stay separate",
               (await cc.get_power_pool_correlation("A1"))["max"] != first["max"], cc.polls)
+
+    print("\n[18] alpha names carry measured correlations")
+    for good in (None, "0.6534_0.2306", "0.55_0.3_news", "0_0.2"):
+        check(f"name accepted: {good!r}", cp.alpha_name_error(good) is None)
+    for bad in ("pcNA_0.3034", "PCna_PPA0.0814_snt27rankmom", "NA_0.3", "0.65", "anonymous", "", "0.6 _0.2"):
+        check(f"name rejected: {bad!r}", cp.alpha_name_error(bad) is not None)
 
     print("\n" + ("ALL PASS" if not FAIL else f"{len(FAIL)} FAILED: {FAIL}"))
     return 1 if FAIL else 0

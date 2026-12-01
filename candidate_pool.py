@@ -24,7 +24,7 @@ enforced at admission time, when it is still cheap to act on, rather than
 discovered on submission day when it is too late.
 
 The pool therefore enforces, on every ``add``:
-  * candidate's own production correlation      < prod_threshold  (default 0.70)
+  * candidate's own production correlation, if known, < prod_threshold (0.70)
   * candidate's own self correlation            < self_threshold  (default 0.70)
   * |corr(candidate, every pool member)|        < prod_threshold  -- SAFETY
   * |corr(candidate, every pool member)|        < mutual_threshold-- DIVERSITY
@@ -33,8 +33,9 @@ Safety is a hard gate (violating it makes the pool self-defeating). Diversity is
 a softer, user-chosen basket rule and can be relaxed with ``allow_diversity_fail``.
 
 Correlations among your own alphas are computed locally from PnL, so admission
-costs no BRAIN correlation slot. Only the candidate's own production correlation
-touches the rate-limited endpoint, and it is cached in the entry.
+costs no BRAIN correlation slot. The candidate's own production correlation is not
+measured at admission (refresh_prod=true asks for it); pool_sync measures it before
+submission.
 """
 
 from __future__ import annotations
@@ -44,11 +45,14 @@ import fcntl
 import inspect
 import json
 import os
+import re
 import tempfile
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+import alpha_audit
 
 # Pyramid category order used for reporting. Mirrors BRAIN's category ids.
 PYRAMID_ORDER: List[str] = [
@@ -407,6 +411,17 @@ async def fetch_self_correlation(client: Any, alpha_id: str) -> Dict[str, Any]:
 # Admission
 # --------------------------------------------------------------------------- #
 
+def entry_region(summary: Dict[str, Any]) -> Any:
+    return summary.get("region")
+
+
+def _robustness_problem(alpha_id: str, summary: Dict[str, Any]) -> Optional[str]:
+    """Why the audit gate refuses this alpha, or None. Only gated regions are checked."""
+    if str(entry_region(summary)).upper() not in alpha_audit.gated_regions():
+        return None
+    return alpha_audit.check_report(pool_path(), alpha_id, summary)
+
+
 async def evaluate_candidate(
     client: Any,
     alpha_id: str,
@@ -415,7 +430,7 @@ async def evaluate_candidate(
     prod_threshold: float = DEFAULT_PROD_THRESHOLD,
     self_threshold: float = DEFAULT_SELF_THRESHOLD,
     mutual_threshold: float = DEFAULT_MUTUAL_THRESHOLD,
-    refresh_prod: bool = True,
+    refresh_prod: bool = False,
     years: int = 4,
 ) -> Dict[str, Any]:
     """Assess whether ``alpha_id`` may join the pool. Never mutates the pool."""
@@ -430,18 +445,31 @@ async def evaluate_candidate(
     if summary.get("status") == "ACTIVE":
         blockers.append("alpha is already submitted (status ACTIVE)")
 
+    robustness_problem = _robustness_problem(alpha_id, summary)
+    if robustness_problem:
+        blockers.append(f"robustness: {robustness_problem}")
+
     # --- own production correlation ---------------------------------------- #
     existing = entries.get(alpha_id) or {}
-    if refresh_prod or existing.get("prod_corr") is None:
+    # Admission does not measure production correlation: the shared slot can take
+    # half an hour per check, which stalled the whole pipeline. It is measured once,
+    # before submission, with pool_sync refresh_prod=true. A value already known is
+    # still respected, and the submission plan reports an unknown one as unknown.
+    if refresh_prod:
         prod = await fetch_production_correlation(client, alpha_id)
     else:
-        prod = {"value": existing.get("prod_corr"), "status": "cached"}
+        prod = {"value": existing.get("prod_corr"), "status": "not_checked"}
     if prod["value"] is None:
-        warnings.append(
-            f"production correlation unavailable ({prod.get('status')}); "
-            "candidate admitted only with force=True"
-        )
-        blockers.append("production correlation unknown")
+        if refresh_prod:
+            warnings.append(
+                f"production correlation unavailable ({prod.get('status')}); "
+                "candidate admitted only with force=True"
+            )
+            blockers.append("production correlation unknown")
+        else:
+            warnings.append(
+                "production correlation not measured; run pool_sync refresh_prod=true before submitting"
+            )
     elif prod["value"] >= prod_threshold:
         blockers.append(
             f"production correlation {prod['value']:.4f} >= {prod_threshold}"
@@ -502,6 +530,7 @@ async def evaluate_candidate(
         "blockers": blockers,
         "warnings": warnings,
         "admissible": not blockers,
+        "robustness_problem": robustness_problem,
         "thresholds": {
             "prod": prod_threshold,
             "self": self_threshold,
@@ -520,7 +549,7 @@ async def add_candidate(
     prod_threshold: float = DEFAULT_PROD_THRESHOLD,
     self_threshold: float = DEFAULT_SELF_THRESHOLD,
     mutual_threshold: float = DEFAULT_MUTUAL_THRESHOLD,
-    refresh_prod: bool = True,
+    refresh_prod: bool = False,
 ) -> Dict[str, Any]:
     """Evaluate and, if it passes, persist the candidate.
 
@@ -547,6 +576,19 @@ async def add_candidate(
                 + ", ".join(v["alpha_id"] for v in report["diversity_violations"])
             )
 
+        # force covers correlation evidence the platform could not supply. It never
+        # covers robustness: that gate exists because notes and overrides let weak
+        # alphas in, and the remedy is to run the audit.
+        if report.get("robustness_problem"):
+            return {
+                "action": "add",
+                "added": False,
+                "alpha_id": alpha_id,
+                "reasons": [f"robustness: {report['robustness_problem']}"],
+                "report": report,
+                "hint": "force does not apply; run scripts/robustness_audit.py and fix what it finds.",
+            }
+
         if rejected_for and not force:
             return {
                 "action": "add",
@@ -566,7 +608,7 @@ async def add_candidate(
             # only evidence of how stale the number is.
             "prod_corr_checked_at": (
                 previous.get("prod_corr_checked_at")
-                if report.get("prod_corr_status") == "cached"
+                if report.get("prod_corr_status") == "not_checked"
                 else _now()
             ),
             "self_corr": report["self_corr"],
@@ -575,6 +617,10 @@ async def add_candidate(
             "added_at": previous.get("added_at") or _now(),
             "forced": bool(rejected_for),
             "forced_reasons": rejected_for or None,
+            "robustness": (
+                "PASS" if str(entry_region(report["summary"])).upper() in alpha_audit.gated_regions()
+                else "NOT_GATED"
+            ),
         })
 
         def _apply(fresh: Dict[str, Any]) -> bool:
@@ -1467,3 +1513,24 @@ async def sync_pool(
         "refresh_prod": refresh_prod,
         "prod_refresh": prod_refresh,
     }
+
+
+_ALPHA_NAME_RE = re.compile(r"^\d+(?:\.\d+)?_\d+(?:\.\d+)?(?:_\S+)?$")
+
+
+def alpha_name_error(name):
+    """Return why an alpha name is invalid, or None when it is acceptable.
+
+    Names must start ``<prod_corr>_<self_corr>`` with measured numbers, so a
+    placeholder such as ``pcNA_0.30`` is rejected. Measure production
+    correlation first, or leave the name unset until it is known.
+    """
+    if name is None:
+        return None
+    if _ALPHA_NAME_RE.match(name):
+        return None
+    return (
+        f"invalid alpha name {name!r}: use <prod_corr>_<self_corr>, e.g. 0.6534_0.2306. "
+        "Run check_correlation first; if production correlation is not available yet, "
+        "leave the name unset."
+    )

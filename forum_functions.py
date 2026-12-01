@@ -521,7 +521,61 @@ class ForumClient:
                         await browser.close()
                         log("Browser closed.", "INFO")
 
+    async def _search_forum_posts_api(self, email: str, password: str, search_query: str,
+                                      max_results: int, locale: str, timeout_seconds: int = 30) -> Dict[str, Any]:
+        """Search community posts through the Zendesk Help Center JSON API.
+
+        2026-11 论坛搜索页改版（li.wq-sr-item / h3 标题），且 headless 浏览器访问
+        搜索页经常超时；JSON 接口复用 SSO 会话，不依赖页面结构，作为首选路径。
+        """
+        session = await self._ensure_support_session(email, password, locale, timeout_seconds)
+        per_page = max(1, min(int(max_results), 100))
+        results: List[Dict[str, Any]] = []
+        users: Dict[Any, str] = {}
+        page_num = 1
+        while len(results) < max_results and page_num <= 5:
+            url = (f"{self.base_url}/api/v2/help_center/community_posts/search.json"
+                   f"?query={quote(search_query)}&per_page={per_page}&page={page_num}&include=users")
+            data = await self._get_support_json(session, url, timeout_seconds)
+            for u in data.get('users') or []:
+                users[u.get('id')] = u.get('name') or str(u.get('id'))
+            batch = data.get('results') or []
+            for item in batch:
+                details = item.get('details') or ''
+                results.append({
+                    'title': item.get('title') or item.get('name') or '',
+                    'link': item.get('html_url') or f"{self.base_url}/hc/{locale}/community/posts/{item.get('id')}",
+                    'snippet': _html_to_text(details)[:300],
+                    'votes': int(item.get('vote_sum') or 0),
+                    'comments': int(item.get('comment_count') or 0),
+                    'author': users.get(item.get('author_id'), str(item.get('author_id') or 'Unknown')),
+                    'date': item.get('created_at') or 'Unknown',
+                    'breadcrumbs': [],
+                    'post_id': str(item.get('id') or ''),
+                })
+                if len(results) >= max_results:
+                    break
+            if not batch or not data.get('next_page'):
+                break
+            page_num += 1
+        log(f"Found {len(results)} results for '{search_query}' via JSON API", "SUCCESS")
+        return {"success": True, "results": results, "total_found": len(results), "source": "api"}
+
     async def search_forum_posts(self, email: str, password: str, search_query: str, max_results: int = 50, locale: str = "zh-cn") -> Dict[str, Any]:
+        """Search forum posts: JSON API first, Playwright page scraping as fallback."""
+        try:
+            api_result = await asyncio.wait_for(
+                self._search_forum_posts_api(email, password, search_query, max_results, locale),
+                timeout=60,
+            )
+            if api_result.get('results'):
+                return api_result
+            log(f"JSON API returned no results for '{search_query}', falling back to page scraping", "INFO")
+        except Exception as e:
+            log(f"JSON API forum search failed ({e}); falling back to page scraping", "WARNING")
+        return await self._search_forum_posts_browser(email, password, search_query, max_results, locale)
+
+    async def _search_forum_posts_browser(self, email: str, password: str, search_query: str, max_results: int = 50, locale: str = "zh-cn") -> Dict[str, Any]:
         """Search for posts on the forum using Playwright, with pagination and timeout protection."""
         if async_playwright is None:
             raise ImportError("Playwright not available. Please install it with: pip install playwright")
@@ -581,31 +635,38 @@ class ForumClient:
                             
                             soup = BeautifulSoup(content, 'html.parser')
                             
-                            results_on_page = soup.select('li.search-result-list-item')
+                            # 2026-11 论坛改版：结果项改为 li.wq-sr-item（h3 标题、wq-sr-meta），旧版选择器保留兼容
+                            results_on_page = soup.select('li.search-result-list-item, li.wq-sr-item')
                             if not results_on_page:
                                 log("No more search results found.", "INFO")
                                 break
 
                             for result in results_on_page:
                                 try:
-                                    title_element = result.select_one('h2.search-result-title a')
-                                    snippet_element = result.select_one('.search-results-description')
+                                    title_element = result.select_one('h2.search-result-title a, h3.search-result-title a, .wq-sr-title a')
+                                    snippet_element = result.select_one('.search-results-description, .search-result-description, .wq-sr-snippet')
                                     
                                     if title_element:
                                         title = title_element.get_text(strip=True)
                                         link = title_element.get('href')
 
                                         votes_element = result.select_one('.search-result-votes span[aria-hidden="true"]')
+                                        if votes_element is None:
+                                            thumbs = result.select_one('.wq-sr-stat i.fa-thumbs-up')
+                                            votes_element = thumbs.parent if thumbs else None
                                         votes_text = votes_element.get_text(strip=True) if votes_element else '0'
                                         votes_match = re.search(r'\d+', votes_text)
                                         votes = int(votes_match.group()) if votes_match else 0
 
                                         comments_element = result.select_one('.search-result-meta-count span[aria-hidden="true"]')
+                                        if comments_element is None:
+                                            bubble = result.select_one('.wq-sr-stat i.fa-comment')
+                                            comments_element = bubble.parent if bubble else None
                                         comments_text = comments_element.get_text(strip=True) if comments_element else '0'
                                         comments_match = re.search(r'\d+', comments_text)
                                         comments = int(comments_match.group()) if comments_match else 0
 
-                                        breadcrumbs_elements = result.select('ol.search-result-breadcrumbs li')
+                                        breadcrumbs_elements = result.select('ol.search-result-breadcrumbs li') or result.select('.wq-sr-path .wq-sr-step')
                                         breadcrumbs = [bc.get_text(strip=True) for bc in breadcrumbs_elements]
                                         
                                         meta_group = result.select_one('ul.meta-group')
@@ -619,6 +680,13 @@ class ForumClient:
                                                 time_element = meta_data_elements[1].select_one('time')
                                                 if time_element:
                                                     post_date = time_element.get('datetime', time_element.get_text(strip=True))
+                                        else:
+                                            author_element = result.select_one('.wq-sr-author')
+                                            if author_element:
+                                                author = author_element.get_text(strip=True)
+                                            time_element = result.select_one('.wq-sr-date time')
+                                            if time_element:
+                                                post_date = time_element.get('datetime', time_element.get_text(strip=True))
 
                                         snippet = snippet_element.get_text(strip=True) if snippet_element else ''
                                         

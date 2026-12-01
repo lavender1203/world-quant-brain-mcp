@@ -2313,11 +2313,21 @@ class BrainApiClient:
             if jwt_token and time.time() < self._auth_validated_until:
                 return
 
+            # Shared login (2026-11-28): a fresh process (every `docker exec mcp python -` helper is one) used to log
+            # in on its own; under load the platform answered 429 to /authentication. Reuse the JWT another process
+            # stored in redis; it is validated below like the process's own token.
+            if not jwt_token:
+                shared = self._shared_jwt_get()
+                if shared:
+                    self.session.cookies.set('t', shared, domain='api.worldquantbrain.com', path='/')
+                    jwt_token = shared
+
             if jwt_token:
                 try:
                     response = await self._request('GET', f"{self.base_url}/authentication")
                     if response.status_code == 200:
                         self._auth_validated_until = time.time() + self._auth_check_ttl_seconds
+                        self._shared_jwt_put(jwt_token)
                         return
                     if response.status_code == 401:
                         self.log("❌ JWT token expired or invalid (401)", "INFO")
@@ -2339,6 +2349,27 @@ class BrainApiClient:
 
             self.log("🔄 Re-authenticating...", "INFO")
             await self._authenticate_unlocked(self.auth_credentials['email'], self.auth_credentials['password'])
+            try:
+                self._shared_jwt_put(self.session.cookies.get('t'))
+            except Exception:
+                pass
+
+    def _shared_jwt_get(self) -> Optional[str]:
+        """JWT stored by another process of this account (redis key auth:jwt), or None."""
+        try:
+            rc = getattr(self, 'redis_client', None)
+            return (rc.get('auth:jwt') or None) if rc is not None else None
+        except Exception:
+            return None
+
+    def _shared_jwt_put(self, token: Optional[str]) -> None:
+        """Publish a validated JWT for other processes; 3 hours, shorter than the platform's token life."""
+        try:
+            rc = getattr(self, 'redis_client', None)
+            if rc is not None and token:
+                rc.set('auth:jwt', token, ex=3 * 3600)
+        except Exception:
+            pass
     
     async def get_self_user_id(self) -> Optional[str]:
         """The account's own user id, fetched once per process.
@@ -9082,8 +9113,9 @@ async def set_alpha_properties(alpha_id: str, name: Optional[str] = None,
       each be at least 100 English characters.
       Args:
         color: may be one of `RED` `GREEN` `YELLOW` `BLUE` `PURPLE`；
-        name: 使用生产相关性和自相关性命名，不能带空格；建议基于 correlation
+        name: 必须以实测的生产相关性和自相关性开头，不能带空格，否则拒绝；基于 correlation
         的最大值命名，例如 `0.6534_0.2306` 表示 prod correlation = 0.6534, self correlation = 0.2306；
+        生产相关性未测出时不要传 name，禁止 pcNA 之类的占位；
         tags 如果alpha质量非常好可以设置 `PowerPoolSelected`，质量不好或不好判断就不要设置tag；
         服务端会对新加的 `PowerPoolSelected` 做硬门槛（REGULAR、prodCorrelation>0、
         margin ≥ 区域盈亏线+2bp（USA/EUR 12.8、MEA 23.6、其他 18.2bp）、近3年费后 solo Sharpe ≥ 0.6），
@@ -9103,6 +9135,9 @@ async def set_alpha_properties(alpha_id: str, name: Optional[str] = None,
         Must be at least 100 English characters. Write in English.
     """
     try:
+        name_error = cpool.alpha_name_error(name)
+        if name_error:
+            return {"error": name_error}
         if descriptions and descriptions == "None":
             return {
                 "error": (
@@ -9184,7 +9219,7 @@ async def pool_check(
     prod_threshold: float = 0.70,
     self_threshold: float = 0.70,
     mutual_threshold: float = 0.40,
-    refresh_prod: bool = True,
+    refresh_prod: bool = False,
 ) -> Dict[str, Any]:
     """Dry-run: may this alpha join the candidate pool? Does NOT modify the pool.
 
@@ -9196,8 +9231,8 @@ async def pool_check(
     basket rule).
 
     Pairwise correlations are computed locally from PnL and consume no BRAIN
-    correlation slot; only the alpha's own production correlation hits the
-    rate-limited endpoint (skip it with refresh_prod=false when cached).
+    correlation slot. The alpha's own production correlation is not measured unless
+    refresh_prod=true; run pool_sync refresh_prod=true before submitting.
     """
     try:
         return await cpool.evaluate_candidate(
@@ -9220,13 +9255,21 @@ async def pool_add(
     prod_threshold: float = 0.70,
     self_threshold: float = 0.70,
     mutual_threshold: float = 0.40,
-    refresh_prod: bool = True,
+    refresh_prod: bool = False,
 ) -> Dict[str, Any]:
     """Admit an alpha to the candidate pool after running the pool_check gates.
 
+    Regions in POOL_ROBUSTNESS_REGIONS (default HKG) also need a PASS report from
+    scripts/robustness_audit.py for this exact expression and settings, at most 30
+    days old. Nothing bypasses that requirement, including force.
+
+    Production correlation is not measured at admission unless refresh_prod=true, so
+    run pool_sync refresh_prod=true before submitting. A known value at or above
+    prod_threshold still blocks.
+
     Rejected candidates are reported with reasons and NOT stored. ``force=true``
-    admits anyway and records ``forced_reasons`` on the entry so the compromise
-    stays visible in later planning. ``allow_diversity_fail=true`` waives only
+    admits anyway on the other gates and records ``forced_reasons`` on the entry so
+    the compromise stays visible in later planning. ``allow_diversity_fail=true`` waives only
     the mutual-correlation basket rule, never the production-safety rule.
 
     This never submits anything.
@@ -10007,7 +10050,9 @@ async def get_daily_and_quarterly_payment(email: str = "", password: str = "") -
 
         # Get base payments
         try:
-            base_response = await brain_client._request('GET', f"{brain_client.base_url}/users/self/activities/base-payment")
+            # 2026-12-01: without the Accept version the platform answers with the REGULAR part only (one column);
+            # version 3.0 gives records [date, regularAlpha, superAlpha] and value = the sum of both parts.
+            base_response = await brain_client._request('GET', f"{brain_client.base_url}/users/self/activities/base-payment", headers={"Accept": "application/json;version=3.0"})
             base_response.raise_for_status()
             base_payments = base_response.json()
         except:
