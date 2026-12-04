@@ -7,6 +7,7 @@ A comprehensive Model Context Protocol (MCP) server for WorldQuant BRAIN platfor
 import json
 import time
 import asyncio
+from zoneinfo import ZoneInfo
 import logging
 from typing import Dict, List, Optional, Any, Tuple, Union, Sequence
 import re
@@ -4618,6 +4619,56 @@ class BrainApiClient:
             self.log(f"Failed to get leaderboard: {str(e)}", "ERROR")
             raise
 
+    async def get_genius_board(self, season: Optional[str] = None, force_refresh: bool = False,
+                               with_leader: bool = False) -> List[Dict[str, Any]]:
+        """Every user's six dimensions for a season: /consultant/boards/genius?date=<quarter start>&aggregate=user.
+
+        ~170 pages of 100, so the merged board is kept on disk for 6 hours (namespace genius_board). With
+        ``with_leader`` the consultant leader board (value factor, weight factor, mean prod / self correlation)
+        is merged in by user (another ~150 pages, cached the same way).
+        """
+        await self.ensure_authenticated()
+        if not season:
+            now = datetime.now(ZoneInfo("America/New_York"))
+            season = f"{now.year}-{(now.month - 1) // 3 * 3 + 1:02d}-01"
+
+        async def pages(path: str, ns: str, key: str) -> List[Dict[str, Any]]:
+            if not force_refresh:
+                env = await self.store.get_envelope(ns, key)
+                if env and env.get('payload') and time.time() - (env.get('fetched_at') or 0) <= 6 * 3600:
+                    return env['payload']
+            first = await self._request_json_with_retries('GET', f"{self.base_url}{path}&limit=100&offset=0", op_name=ns)
+            rows = list(first.get('results') or [])
+            total = int(first.get('count') or 0)
+            sem = asyncio.Semaphore(3)
+
+            async def one(off: int):
+                async with sem:
+                    j = await self._request_json_with_retries('GET', f"{self.base_url}{path}&limit=100&offset={off}", op_name=ns)
+                    return j.get('results') or []
+            for chunk in await asyncio.gather(*(one(o) for o in range(100, total, 100))):
+                rows.extend(chunk)
+            if rows:
+                await self.store.put(ns, key, rows)
+            return rows
+
+        board = await pages(f"/consultant/boards/genius?date={season}&aggregate=user", 'genius_board', season)
+        if with_leader:
+            lead = await pages("/consultant/boards/leader?aggregate=user", 'leader_board', 'current')
+            by = {r.get('user'): r for r in lead if r.get('user')}
+            board = [{**u, **{k: v for k, v in (by.get(u.get('user')) or {}).items() if k not in u}} for u in board]
+        return board
+
+    async def get_genius_ranking(self, season: Optional[str] = None, overrides: Optional[Dict[str, float]] = None,
+                                 user_id: Optional[str] = None, base_alpha_count: int = 40, top_n: int = 0,
+                                 force_refresh: bool = False) -> Dict[str, Any]:
+        import genius_rank
+        board = await self.get_genius_board(season, force_refresh=force_refresh)
+        uid = user_id or await self.get_self_user_id()
+        out = genius_rank.analyse(board, uid, overrides=overrides, base_alpha_count=base_alpha_count, top_n=top_n)
+        out['season'] = season or 'current quarter'
+        return out
+
     # --- SPC (Systematic Predictions Challenge) ---
 
     SPC_MODELS = ("gpt", "claude", "gemini", "deepseek", "kimi", "qwen", "glm", "llama", "minimax", "mistral")
@@ -8658,6 +8709,36 @@ async def get_leaderboard(user_id: Optional[str] = None) -> Dict[str, Any]:
     """
     try:
         return await brain_client.get_leaderboard(user_id)
+    except Exception as e:
+        return {"error": f"An unexpected error occurred: {str(e)}"}
+
+
+@mcp.tool()
+async def get_genius_ranking(season: Optional[str] = None, overrides: Optional[Dict[str, float]] = None,
+                             user_id: Optional[str] = None, base_alpha_count: int = 40, top_n: int = 0,
+                             force_refresh: bool = False) -> Dict[str, Any]:
+    """
+    Six-dimension (genius) standing of the account: the six values, the rank of each inside the
+    grandmaster / master / expert tiers, the summed total, the tier position against the estimated level
+    quota, the median of each dimension among users inside the quota, and - per dimension alone - the
+    value that would bring the account inside the quota.
+
+    Tiers: signals / pyramids / max of the four combined performances at the level's threshold
+    (GM 220 / 60 / 2). Higher is better for operatorCount, fieldCount, communityActivity,
+    maxSimulationStreak; lower for operatorAvg, fieldAvg. Quotas (GM min(75, 2%), master min(250, 8%),
+    expert min(675, 20%) of users with >= base_alpha_count signals) are an estimate, not an API value.
+    The board (~17k users) is cached 6 h.
+
+    Args:
+        season: quarter start "YYYY-MM-01" (default: the current quarter, US Eastern)
+        overrides: what-if values, e.g. {"operatorCount": 110, "operatorAvg": 4.2}
+        user_id: rank another user (default: this account)
+        base_alpha_count: signal floor of the quota base (default 40)
+        top_n: also list the first N users of each tier
+        force_refresh: refetch the board
+    """
+    try:
+        return await brain_client.get_genius_ranking(season, overrides, user_id, base_alpha_count, top_n, force_refresh)
     except Exception as e:
         return {"error": f"An unexpected error occurred: {str(e)}"}
 
