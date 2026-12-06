@@ -522,6 +522,19 @@ scope="alphas"      # 刷新指定 alpha_ids 的详情与 PnL
 
 ---
 
+### Osmosis 点数与 SPC 提交管理
+
+`osmosis_spc_functions.py`，直接读写平台（不走 alpha 缓存：缓存里的点数和状态可能是 7 天前的）。所有写操作默认 `dry_run=true`，只返回计划；传 `dry_run=false` 才真正写入。
+
+| 操作 | Osmosis | SPC |
+|---|---|---|
+| 查 | `osmosis_summary`（可分配 scope 与平台合计）、`osmosis_list_points`（按区分页列出持点 alpha + 每个 scope 是否正好 100,000 点 / ≥10 条）、`osmosis_get_points` | `get_spc_submissions`、`get_spc_submission`、`get_spc_leaderboard` |
+| 增 / 改 | `osmosis_set_points({"ID": 8000})`：先减后加，逐条写后回读校验，第一条失败即停，并预测改后 scope 合计；`osmosis_scale_scope`（等比缩放到正好 100,000） | `create_spc_submission`、`set_spc_submission_weight` |
+| 删 | `osmosis_set_points({"ID": null})`（平台拒绝 0，清点数要发 null） | `withdraw_spc_submissions`（平台没有 DELETE：权重设 0 即停用） |
+| 清空 | `osmosis_clear_points`（指定 alpha / 整个 scope / `all_scopes=true` 全部） | `clear_spc_submissions`（所有权重 >0 的提交设为 0） |
+
+点数每周日 23:59（美东）锁定，从 8 天后的周一开始生效。离线测试：`test_osmosis_spc.py`。
+
 ## 四、在 Claude Code 中配置使用
 
 Claude Code 通过 HTTP transport 接入本服务。

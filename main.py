@@ -8849,6 +8849,125 @@ async def get_spc_leaderboard(
         return {"error": f"An unexpected error occurred: {str(e)}"}
 
 
+# --- Osmosis point allocation + SPC management (osmosis_spc_functions.py) ---
+
+def _osm():
+    from osmosis_spc_functions import OsmosisSpcClient
+    return OsmosisSpcClient(brain_client)
+
+@mcp.tool()
+async def osmosis_summary() -> Dict[str, Any]:
+    """
+    Osmosis: the scopes (region x delay) this account may allocate and the platform's per-scope totals.
+    Read straight from the platform (GET /users/self/osmosis/summary), not from the cache.
+    """
+    try:
+        return await _osm().osmosis_summary()
+    except Exception as e:
+        return {"error": f"An unexpected error occurred: {str(e)}"}
+
+@mcp.tool()
+async def osmosis_list_points(region: Optional[str] = None, delay: Optional[int] = None,
+                              with_points_only: bool = True) -> Dict[str, Any]:
+    """
+    Osmosis (query): submitted alphas with their osmosisPoints, read live from the platform
+    (the alpha cache keeps points up to 7 days, so it is not used), plus a per-scope report
+    flagging scopes that are not exactly 100,000 points on at least 10 alphas.
+
+    Args:
+        region: One region (e.g. "USA"); default all regions
+        delay: 0 or 1; default both
+        with_points_only: Only alphas holding points (default True)
+    """
+    try:
+        return await _osm().osmosis_list(region, delay, with_points_only)
+    except Exception as e:
+        return {"error": f"An unexpected error occurred: {str(e)}"}
+
+@mcp.tool()
+async def osmosis_get_points(alpha_id: str) -> Dict[str, Any]:
+    """Osmosis (query): one alpha's live osmosisPoints, status, region, delay and universe."""
+    try:
+        return await _osm().osmosis_get(alpha_id)
+    except Exception as e:
+        return {"error": f"An unexpected error occurred: {str(e)}"}
+
+@mcp.tool()
+async def osmosis_set_points(points: Dict[str, Optional[int]], dry_run: bool = True,
+                             check_scopes: bool = True) -> Dict[str, Any]:
+    """
+    Osmosis (add / update / remove): set points on alphas. {"ALPHA_ID": 8000} sets 8000 points
+    (adds the alpha to its scope if it had none); {"ALPHA_ID": null} or 0 clears it (the
+    platform rejects 0, so null is sent).
+
+    Decreases are written before increases; every write is read back and verified; the first
+    failed write stops the batch. With check_scopes the resulting scope totals are projected
+    and a scope that would not hold exactly 100,000 points on >= 10 alphas is flagged.
+    Points lock Sunday 23:59 US Eastern and take effect the Monday eight days later.
+
+    Args:
+        points: Map alpha_id -> points (int) or null to clear
+        dry_run: Default True = only return the plan; pass False to write
+        check_scopes: Project the scope totals after the change (default True)
+    """
+    try:
+        return await _osm().osmosis_set_points(points, dry_run, check_scopes)
+    except Exception as e:
+        return {"error": f"An unexpected error occurred: {str(e)}"}
+
+@mcp.tool()
+async def osmosis_clear_points(alpha_ids: Optional[List[str]] = None, region: Optional[str] = None,
+                               delay: Optional[int] = None, all_scopes: bool = False,
+                               dry_run: bool = True) -> Dict[str, Any]:
+    """
+    Osmosis (clear): remove points from the given alphas, from a whole scope (region, optionally
+    delay), or from every scope (all_scopes=True). Default dry_run=True returns the plan only.
+    """
+    try:
+        return await _osm().osmosis_clear(alpha_ids, region, delay, all_scopes, dry_run)
+    except Exception as e:
+        return {"error": f"An unexpected error occurred: {str(e)}"}
+
+@mcp.tool()
+async def osmosis_scale_scope(region: str, delay: int = 1, dry_run: bool = True) -> Dict[str, Any]:
+    """
+    Osmosis (update): rescale one scope proportionally so it holds exactly 100,000 points
+    (the platform's "Osmosis Scale"). Default dry_run=True returns the plan only.
+    """
+    try:
+        return await _osm().osmosis_scale_scope(region, delay, dry_run)
+    except Exception as e:
+        return {"error": f"An unexpected error occurred: {str(e)}"}
+
+@mcp.tool()
+async def get_spc_submission(submission_id: str) -> Dict[str, Any]:
+    """SPC (query): one submission by id (searched through every page of the user's submissions)."""
+    try:
+        return await _osm().spc_get(submission_id)
+    except Exception as e:
+        return {"error": f"An unexpected error occurred: {str(e)}"}
+
+@mcp.tool()
+async def withdraw_spc_submissions(submission_ids: List[str], dry_run: bool = True) -> Dict[str, Any]:
+    """
+    SPC (delete): withdraw submissions by setting their weight to 0. The platform has no DELETE;
+    a weight-0 prompt stops running and can be re-weighted later with set_spc_submission_weight.
+    Default dry_run=True returns the plan only.
+    """
+    try:
+        return await _osm().spc_withdraw(submission_ids, dry_run)
+    except Exception as e:
+        return {"error": f"An unexpected error occurred: {str(e)}"}
+
+@mcp.tool()
+async def clear_spc_submissions(dry_run: bool = True) -> Dict[str, Any]:
+    """SPC (clear): withdraw (weight 0) every submission whose weight is above 0. Default dry_run=True."""
+    try:
+        return await _osm().spc_clear(dry_run)
+    except Exception as e:
+        return {"error": f"An unexpected error occurred: {str(e)}"}
+
+
 # --- Forum Tools ---
 
 @mcp.tool()
