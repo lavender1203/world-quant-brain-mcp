@@ -4670,10 +4670,28 @@ class BrainApiClient:
         return out
 
     # --- SPC (Systematic Predictions Challenge) ---
+    # Contract re-verified against OPTIONS /competitions/spc/submissions on 2026-12-06:
+    # - `model`+`modelVersion` were replaced (2026-10-15) by one `modelFamily` enum, fetched live.
+    # - sampleOutput (<=100000 chars) is a JSON array of 7-field records (2026-09-04);
+    #   the old {"ISIN|MIC": score} map is obsolete.
+    # - investment_horizon must be < 60 days for new submissions (2026-12-02 notice).
+    # - Identical prompt/sampleOutput across submissions -> both are decommissioned (2026-10-21).
+    # - Active cap counts submission slots with weight > 0 (50).
 
-    SPC_MODELS = ("gpt", "claude", "gemini", "deepseek", "kimi", "qwen", "glm", "llama", "minimax", "mistral")
     SPC_FREQUENCIES = ("daily", "weekly", "monthly", "quarterly")
-    _SPC_ISIN_MIC_RE = re.compile(r"^[A-Z]{2}[A-Z0-9]{9}[0-9]\|[A-Z0-9]{4}$")
+    SPC_LEGACY_FAMILY = {
+        "kimi": "moonshotai.kimi-k2.5",
+        "deepseek": "deepseek.v3.2",
+        "qwen": "qwen.qwen3-235b-a22b-2507-v1:0",
+    }
+    SPC_RECORD_FIELDS = ("company_name", "ticker", "isin", "mic",
+                         "confidence_score", "investment_horizon", "return_prediction")
+    SPC_MAX_PROMPT = 10000
+    SPC_MAX_SAMPLE = 100000
+    SPC_MAX_HORIZON_EXCLUSIVE = 60
+    SPC_ACTIVE_CAP = 50
+    _SPC_ISIN_RE = re.compile(r"^[A-Z]{2}[A-Z0-9]{9}[0-9]$")
+    _SPC_MIC_RE = re.compile(r"^[A-Z0-9]{4}$")
 
     @staticmethod
     def _spc_isin_checksum_valid(isin: str) -> bool:
@@ -4696,15 +4714,19 @@ class BrainApiClient:
         return total % 10 == 0
 
     def _validate_spc_sample_output(self, sample_output: str) -> List[str]:
-        """Validate an SPC sample output string against the competition contract.
+        """Validate an SPC sample output string against the current contract.
 
-        Checks: parseable JSON object, ISIN|MIC key format, ISIN checksum,
-        numeric confidence scores within [-1, 1]. Returns a list of error strings.
+        Expects a JSON array of records with company_name, ticker (no spaces), isin
+        (checksum-valid), mic, confidence_score in [-1, 1] (carries direction),
+        investment_horizon integer in 1..59, return_prediction >= 0.
         """
         errors: List[str] = []
-        stripped = (sample_output or "").strip()
+        raw = sample_output or ""
+        stripped = raw.strip()
         if not stripped:
             return ["sample_output is empty"]
+        if len(raw) > self.SPC_MAX_SAMPLE:
+            errors.append(f"sample_output exceeds {self.SPC_MAX_SAMPLE} characters ({len(raw)})")
         if stripped.startswith("```") or stripped.endswith("```"):
             errors.append("sample_output contains markdown code fences; must be pure JSON")
         try:
@@ -4712,50 +4734,121 @@ class BrainApiClient:
         except json.JSONDecodeError as exc:
             errors.append(f"sample_output is not valid JSON: {exc.msg} at line {exc.lineno}, column {exc.colno}")
             return errors
-        if not isinstance(data, dict):
-            errors.append("sample_output top-level value must be a JSON object")
+        if isinstance(data, dict):
+            errors.append("sample_output is the obsolete {\"ISIN|MIC\": score} map; the platform now expects "
+                          "an array of records {company_name, ticker, isin, mic, confidence_score, "
+                          "investment_horizon, return_prediction}")
             return errors
-        if not data:
-            errors.append("sample_output object must not be empty")
-        for key, value in data.items():
-            if not self._SPC_ISIN_MIC_RE.match(str(key)):
-                errors.append(f"invalid key format, expected ISIN|MIC: {key!r}")
+        if not isinstance(data, list) or not data:
+            errors.append("sample_output must be a non-empty JSON array of records")
+            return errors
+        seen: set = set()
+        for i, rec in enumerate(data):
+            if not isinstance(rec, dict):
+                errors.append(f"[{i}] is not an object")
                 continue
-            isin = str(key).split("|", 1)[0]
-            if not self._spc_isin_checksum_valid(isin):
-                errors.append(f"invalid ISIN checksum: {isin}")
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                errors.append(f"confidence score must be numeric for {key!r}")
-            elif not math.isfinite(value):
-                errors.append(f"confidence score must be finite for {key!r}")
-            elif value < -1.0 or value > 1.0:
-                errors.append(f"confidence score out of [-1, 1] for {key!r}: {value}")
+            missing = [f for f in self.SPC_RECORD_FIELDS if f not in rec]
+            if missing:
+                errors.append(f"[{i}] missing fields {missing}")
+                continue
+            isin, mic, ticker = rec["isin"], rec["mic"], rec["ticker"]
+            if not (isinstance(isin, str) and self._SPC_ISIN_RE.match(isin) and self._spc_isin_checksum_valid(isin)):
+                errors.append(f"[{i}] invalid ISIN {isin!r}")
+            if not (isinstance(mic, str) and self._SPC_MIC_RE.match(mic)):
+                errors.append(f"[{i}] invalid MIC {mic!r}")
+            if not isinstance(ticker, str) or not ticker or " " in ticker:
+                errors.append(f"[{i}] ticker {ticker!r} is empty or contains a space")
+            if not isinstance(rec["company_name"], str) or not rec["company_name"].strip():
+                errors.append(f"[{i}] company_name is empty")
+            cs, ih, rp = rec["confidence_score"], rec["investment_horizon"], rec["return_prediction"]
+            if isinstance(cs, bool) or not isinstance(cs, (int, float)) or not math.isfinite(cs) or not -1 <= cs <= 1:
+                errors.append(f"[{i}] confidence_score {cs!r} must be a number in [-1, 1]")
+            if (isinstance(ih, bool) or not isinstance(ih, int)
+                    or not 1 <= ih < self.SPC_MAX_HORIZON_EXCLUSIVE):
+                errors.append(f"[{i}] investment_horizon {ih!r} must be an integer in 1..{self.SPC_MAX_HORIZON_EXCLUSIVE - 1}")
+            if isinstance(rp, bool) or not isinstance(rp, (int, float)) or not math.isfinite(rp) or rp < 0:
+                errors.append(f"[{i}] return_prediction {rp!r} must be a number >= 0")
+            key = f"{isin}|{mic}"
+            if key in seen:
+                errors.append(f"[{i}] duplicate instrument {key}")
+            seen.add(key)
         return errors
 
     def _validate_spc_fields(
         self,
         name: Optional[str] = None,
         prompt: Optional[str] = None,
-        model: Optional[str] = None,
+        model_family: Optional[str] = None,
         weight: Optional[float] = None,
         update_frequency: Optional[str] = None,
+        allowed_families: Optional[Sequence[str]] = None,
     ) -> List[str]:
         """Validate SPC submission metadata fields. Only non-None fields are checked."""
         errors: List[str] = []
-        if name is not None and len(name) > 200:
-            errors.append(f"name exceeds 200 characters ({len(name)})")
+        if name is not None:
+            if not name.strip():
+                errors.append("name is empty")
+            if len(name) > 200:
+                errors.append(f"name exceeds 200 characters ({len(name)})")
         if prompt is not None:
             if not prompt.strip():
                 errors.append("prompt is empty")
-            if len(prompt) > 10000:
-                errors.append(f"prompt exceeds 10000 characters ({len(prompt)})")
-        if model is not None and model not in self.SPC_MODELS:
-            errors.append(f"model must be one of {list(self.SPC_MODELS)}, got {model!r}")
+            if len(prompt) > self.SPC_MAX_PROMPT:
+                errors.append(f"prompt exceeds {self.SPC_MAX_PROMPT} characters ({len(prompt)})")
+        if model_family is not None and allowed_families is not None and model_family not in allowed_families:
+            errors.append(f"model_family {model_family!r} is not offered by the platform; "
+                          f"see get_spc_submission_options")
         if update_frequency is not None and update_frequency not in self.SPC_FREQUENCIES:
             errors.append(f"update_frequency must be one of {list(self.SPC_FREQUENCIES)}, got {update_frequency!r}")
-        if weight is not None and not (0.0 <= float(weight) <= 1.0):
-            errors.append(f"weight must be between 0 and 1, got {weight}")
+        if weight is not None:
+            try:
+                w = float(weight)
+                if not 0.0 <= w <= 1.0:
+                    errors.append(f"weight must be between 0 and 1, got {weight}")
+                elif round(w, 2) != w:
+                    errors.append(f"weight {weight} has more than 2 decimal places")
+            except (TypeError, ValueError):
+                errors.append(f"weight {weight!r} is not numeric")
         return errors
+
+    async def get_spc_submission_options(self) -> Dict[str, Any]:
+        """Live submission schema from OPTIONS: model families, frequencies, limits, status meanings."""
+        await self.ensure_authenticated()
+        try:
+            response = await self._request('OPTIONS', f"{self.base_url}/competitions/spc/submissions")
+            response.raise_for_status()
+            post = response.json().get("actions", {}).get("POST", {})
+        except Exception as e:
+            self.log(f"Failed to get SPC submission options: {str(e)}", "ERROR")
+            raise
+        families = []
+        for group in (post.get("modelFamily", {}).get("choices") or []):
+            for item in group.get("items") or []:
+                families.append({"value": item.get("value"), "label": item.get("label"), "group": group.get("value")})
+        return {
+            "model_families": families,
+            "update_frequencies": [c.get("value") for c in (post.get("updateFrequency", {}).get("choices") or [])],
+            "limits": {
+                "name": post.get("name", {}).get("maxLength"),
+                "prompt": post.get("prompt", {}).get("maxLength"),
+                "sampleOutput": post.get("sampleOutput", {}).get("maxLength"),
+                "weight": {k: post.get("weight", {}).get(k) for k in ("minValue", "maxValue", "rounding")},
+                "investment_horizon": f"< {self.SPC_MAX_HORIZON_EXCLUSIVE} days (2026-12-02 notice)",
+                "active_submissions": self.SPC_ACTIVE_CAP,
+            },
+            "statuses": post.get("status", {}).get("choices"),
+        }
+
+    async def _spc_list_all_submissions(self) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        offset = 0
+        while True:
+            page = await self.get_spc_submissions(limit=100, offset=offset)
+            results = page.get("results") or []
+            out += results
+            if not page.get("next") or not results:
+                return out
+            offset += len(results)
 
     async def get_spc_submissions(self, limit: int = 50, offset: int = 0) -> Dict[str, Any]:
         """List the current user's SPC prompt submissions."""
@@ -4777,40 +4870,71 @@ class BrainApiClient:
         name: str,
         prompt: str,
         sample_output: str,
-        model: str,
-        model_version: str,
+        model_family: str,
         weight: float,
         update_frequency: str,
         skip_validation: bool = False,
+        dry_run: bool = False,
     ) -> Dict[str, Any]:
-        """Create a new SPC prompt submission."""
+        """Create a new SPC prompt submission (modelFamily contract, 2026-10+)."""
         await self.ensure_authenticated()
+        model_family = self.SPC_LEGACY_FAMILY.get(model_family, model_family)
+        warnings: List[str] = []
         if not skip_validation:
-            errors = self._validate_spc_fields(name, prompt, model, weight, update_frequency)
+            options = await self.get_spc_submission_options()
+            allowed = [f["value"] for f in options["model_families"]]
+            errors = self._validate_spc_fields(name, prompt, model_family, weight, update_frequency, allowed)
             errors += self._validate_spc_sample_output(sample_output)
+            live = await self._spc_list_all_submissions()
+            for s in live:
+                try:
+                    live_weight = float(s.get("weight") or 0)
+                except (TypeError, ValueError):
+                    live_weight = 0.0
+                if live_weight <= 0:
+                    continue
+                if (s.get("prompt") or "").strip() == prompt.strip():
+                    errors.append(f"prompt is identical to live submission {s.get('id')} "
+                                  f"(duplicates get both submissions decommissioned)")
+                if (s.get("sampleOutput") or "").strip() == (sample_output or "").strip():
+                    errors.append(f"sample_output is identical to live submission {s.get('id')} "
+                                  f"(duplicates get both submissions decommissioned)")
+            active = sum(1 for s in live if float(s.get("weight") or 0) > 0)
+            if active >= self.SPC_ACTIVE_CAP:
+                (warnings if dry_run else errors).append(f"{active} submissions already have weight > 0 (cap {self.SPC_ACTIVE_CAP}); "
+                              f"set one to 0 first or the platform answers 429")
             if errors:
                 return {
                     "error": "Local validation failed; nothing was submitted",
                     "validation_errors": errors,
                     "hint": "Fix the errors or pass skip_validation=true to submit anyway",
                 }
+            if update_frequency != "daily":
+                warnings.append("weight changes on non-daily prompts only take effect after the current cycle")
         payload = {
             "name": name,
             "prompt": prompt,
             "sampleOutput": sample_output,
-            "model": model,
-            "modelVersion": model_version,
+            "modelFamily": model_family,
             "weight": round(float(weight), 2),
             "updateFrequency": update_frequency,
         }
+        if dry_run:
+            return {"dry_run": True, "would_submit": {**payload, "prompt": f"<{len(prompt)} chars>",
+                                                      "sampleOutput": f"<{len(sample_output)} chars>"},
+                    "warnings": warnings}
         try:
             response = await self._request(
                 'POST', f"{self.base_url}/competitions/spc/submissions", json=payload
             )
-            if response.status_code == 400:
-                return {"error": "Server rejected the submission", "details": self._response_payload(response)}
+            if response.status_code in (400, 429):
+                return {"error": "Server rejected the submission", "status_code": response.status_code,
+                        "details": self._response_payload(response)}
             response.raise_for_status()
-            return response.json()
+            result = response.json()
+            if warnings and isinstance(result, dict):
+                result["warnings"] = warnings
+            return result
         except Exception as e:
             self.log(f"Failed to create SPC submission: {str(e)}", "ERROR")
             raise
@@ -4820,7 +4944,8 @@ class BrainApiClient:
 
         The API only allows changing weight after creation; all other fields are
         immutable. To change a prompt's content, create a new submission and set
-        the old one's weight to 0.
+        the old one's weight to 0. Daily prompts pick up the change at the next run;
+        weekly/monthly/quarterly ones only after the current cycle ends.
         """
         await self.ensure_authenticated()
         errors = self._validate_spc_fields(weight=weight)
@@ -4832,8 +4957,9 @@ class BrainApiClient:
                 f"{self.base_url}/competitions/spc/submissions/{submission_id}",
                 json={"weight": round(float(weight), 2)},
             )
-            if response.status_code == 400:
-                return {"error": "Server rejected the update", "details": self._response_payload(response)}
+            if response.status_code in (400, 429):
+                return {"error": "Server rejected the update", "status_code": response.status_code,
+                        "details": self._response_payload(response)}
             response.raise_for_status()
             return response.json()
         except Exception as e:
@@ -8746,6 +8872,23 @@ async def get_genius_ranking(season: Optional[str] = None, overrides: Optional[D
 # --- SPC (Systematic Predictions Challenge) Tools ---
 
 @mcp.tool()
+async def get_spc_submission_options() -> Dict[str, Any]:
+    """
+    Live SPC submission schema, read from the platform (OPTIONS /competitions/spc/submissions).
+
+    Returns:
+        model_families: every valid modelFamily value (e.g. "moonshotai.kimi-k2.5",
+            "deepseek.v3.2", "qwen.qwen3-235b-a22b-2507-v1:0") with label and group
+        update_frequencies, field limits (prompt 10000, sampleOutput 100000, weight 0..1
+            with 2 decimals, investment_horizon < 60, 50 active), and the status meanings
+            (Active / Failed / Unstable Output)
+    """
+    try:
+        return await brain_client.get_spc_submission_options()
+    except Exception as e:
+        return {"error": f"An unexpected error occurred: {str(e)}"}
+
+@mcp.tool()
 async def get_spc_submissions(limit: int = 50, offset: int = 0) -> Dict[str, Any]:
     """
     List the current user's SPC (Systematic Predictions Challenge) prompt submissions.
@@ -8755,8 +8898,8 @@ async def get_spc_submissions(limit: int = 50, offset: int = 0) -> Dict[str, Any
         offset: Pagination offset (default: 0)
 
     Returns:
-        Paginated list of submissions with id, name, prompt, sampleOutput, model,
-        modelVersion, weight, updateFrequency, lastModified, and status
+        Paginated list of submissions with id, name, prompt, sampleOutput, modelFamily,
+        weight, updateFrequency, lastModified, and status (Active / Failed / Unstable Output)
     """
     try:
         return await brain_client.get_spc_submissions(limit, offset)
@@ -8768,38 +8911,53 @@ async def create_spc_submission(
     name: str,
     prompt: str,
     sample_output: str,
-    model: str,
-    model_version: str,
+    model_family: str,
     weight: float,
     update_frequency: str,
     skip_validation: bool = False,
+    dry_run: bool = False,
 ) -> Dict[str, Any]:
     """
     Create a new SPC (Systematic Predictions Challenge) prompt submission.
 
-    The prompt is run periodically by the platform on the chosen model; its JSON
-    output (ISIN|MIC keys, confidence scores in [-1, 1]) forms a long/short
-    portfolio whose PnL is scored. Local validation of the sample output
-    (JSON shape, ISIN|MIC format, ISIN checksum, score range) runs before
-    submitting; failures are returned without submitting.
+    The prompt is run by the platform on the chosen model; its JSON output (an array
+    of stock records) forms a long/short portfolio scaled by weight. Submissions are
+    irreversible: only weight can change afterwards.
+
+    Local checks run first (unless skip_validation): field limits, modelFamily against
+    the live platform list, sample output record format, duplicate prompt/sample
+    against your live submissions (duplicates get both decommissioned), and the
+    50-active cap. Failures are returned without submitting.
 
     Args:
         name: Submission name (max 200 characters)
         prompt: English prompt text sent to the model (max 10000 characters)
-        sample_output: Sample JSON output produced by the prompt, as a string.
-            Must be a pure JSON object mapping "ISIN|MIC" to numeric scores in [-1, 1]
-        model: One of gpt, claude, gemini, deepseek, kimi, qwen, glm, llama, minimax, mistral
-        model_version: Model version string, e.g. "5" or "4.8" (max 100 characters)
-        weight: Prompt weight between 0 and 1 (two decimals). 0 means the prompt does not run
-        update_frequency: One of daily, weekly, monthly, quarterly
+        sample_output: Sample JSON output, as a string: an array of records
+            [{"company_name": "Microsoft Corporation", "ticker": "MSFT",
+              "isin": "US5949181045", "mic": "XNAS", "confidence_score": 0.62,
+              "investment_horizon": 5, "return_prediction": 0.021}, ...]
+            confidence_score in [-1, 1] carries the direction; return_prediction >= 0
+            is the expected move size; investment_horizon is an integer number of
+            trading days, 1..59; ticker has no spaces; ISINs must pass the checksum.
+            Max 100000 characters. Best taken from a real run of the prompt: the
+            platform marks prompts whose live output drifts far from the sample
+            "Unstable Output".
+        model_family: A modelFamily value from get_spc_submission_options, e.g.
+            "moonshotai.kimi-k2.5", "deepseek.v3.2", "qwen.qwen3-235b-a22b-2507-v1:0".
+            The short names "kimi", "deepseek", "qwen" map to those three.
+        weight: Prompt weight between 0 and 1 (two decimals); scales the position size.
+            0 means the prompt does not run
+        update_frequency: One of daily, weekly, monthly, quarterly (daily applies weight
+            changes at the next run; the others only after the current cycle)
         skip_validation: Submit even if local validation fails (default: False)
+        dry_run: Run the checks and return the payload without submitting (default: False)
 
     Returns:
-        The created submission (including its id), or validation errors
+        The created submission (including its id), the dry-run plan, or validation errors
     """
     try:
         return await brain_client.create_spc_submission(
-            name, prompt, sample_output, model, model_version, weight, update_frequency, skip_validation
+            name, prompt, sample_output, model_family, weight, update_frequency, skip_validation, dry_run
         )
     except Exception as e:
         return {"error": f"An unexpected error occurred: {str(e)}"}
@@ -8813,6 +8971,9 @@ async def set_spc_submission_weight(submission_id: str, weight: float) -> Dict[s
     is no DELETE, and prompt text, model, and frequency are immutable. To change
     a prompt's content, create a new submission with create_spc_submission and
     set the old one's weight to 0. Use get_spc_submissions to find ids.
+    Weight scales the prompt's position size (weights do not need to sum to 1).
+    Daily prompts use the new weight at the next run; weekly and longer ones only
+    after the current cycle ends.
 
     Args:
         submission_id: Id of the submission to update (e.g. "V45nl1y")
@@ -8835,8 +8996,12 @@ async def get_spc_leaderboard(
     """
     Get the SPC (Systematic Predictions Challenge) monthly leaderboard.
 
+    The monthly rank is by cumulative raw PnL; scaledDailyPnl is a same-day min-max
+    display value and cannot be summed across days. Only the current and previous
+    month are served. At month end the final board puts stipend-eligible users first.
+
     Args:
-        board: Month key like "202607" (default: current month, chosen server-side)
+        board: Month key like "202612" (default: current month, chosen server-side)
         limit: Maximum number of entries to return (default: 30)
         offset: Pagination offset (default: 0)
 
