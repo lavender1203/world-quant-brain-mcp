@@ -1286,6 +1286,9 @@ class BrainApiClient:
         # redis_client is created further down; the limiter is attached to it in
         # _attach_rate_limiter_backend() once that connection exists.
         self.rate_limiter = EndpointRateLimiter(self.log, safety=_rl_safety)
+        # Last daily simulation quota read from a POST /simulations response
+        # (x-ratelimit-remaining / x-ratelimit-limit). Shared through Redis.
+        self.sim_quota: Optional[Dict[str, Any]] = None
         self._auth_lock = asyncio.Lock()
         self._self_user_id: Optional[str] = None
         self._self_user_id_lock = asyncio.Lock()
@@ -1925,6 +1928,69 @@ class BrainApiClient:
             self._forum_rate_limit_until = now + self._forum_rate_limit_seconds
             return None
     
+    _SIM_QUOTA_KEY = 'sim_quota:last'
+
+    def _observe_sim_quota(self, response: Optional[requests.Response]) -> None:
+        """Record the daily simulation quota the platform reports on POST /simulations.
+
+        The platform returns ``x-ratelimit-remaining`` / ``x-ratelimit-limit``
+        (the daily simulation budget, e.g. 5000) on every simulation POST. A
+        POST whose remaining equals the limit did not consume quota (e.g. a
+        simulation using only fields flagged ``underutilized``).
+        """
+        if response is None:
+            return
+        try:
+            rem = response.headers.get('x-ratelimit-remaining')
+            lim = response.headers.get('x-ratelimit-limit')
+            if rem is None:
+                return
+            now = datetime.now(ZoneInfo("America/New_York"))
+            prev = self.sim_quota_status(include_stale=True) or {}
+            rec = {
+                'remaining': int(float(rem)),
+                'limit': int(float(lim)) if lim is not None else None,
+                'observed_at': now.isoformat(timespec='seconds'),
+                'day_et': now.date().isoformat(),
+                'status_code': response.status_code,
+            }
+            if rec['limit']:
+                rec['used'] = rec['limit'] - rec['remaining']
+                rec['charged'] = rec['remaining'] < rec['limit'] and (
+                    prev.get('day_et') != rec['day_et']
+                    or prev.get('remaining') is None
+                    or rec['remaining'] < prev['remaining'])
+            self.sim_quota = rec
+            if self.redis_client:
+                try:
+                    self.redis_client.set(self._SIM_QUOTA_KEY, json.dumps(rec))
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def sim_quota_status(self, include_stale: bool = False) -> Optional[Dict[str, Any]]:
+        """Latest observed daily simulation quota (any process sharing Redis)."""
+        rec = None
+        if self.redis_client:
+            try:
+                raw = self.redis_client.get(self._SIM_QUOTA_KEY)
+                if raw:
+                    rec = json.loads(raw)
+            except Exception:
+                rec = None
+        rec = rec or self.sim_quota
+        if not rec:
+            return None
+        rec = dict(rec)
+        today = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+        rec['stale'] = rec.get('day_et') != today
+        if rec['stale']:
+            if not include_stale:
+                rec['note'] = ('Last reading is from an earlier platform day (US Eastern); '
+                               'the quota has reset since. The next simulation POST refreshes it.')
+        return rec
+
     async def _request(self, method: str, url: str, **kwargs) -> requests.Response:
         """Run blocking requests I/O in a worker thread to avoid blocking the asyncio event loop.
 
@@ -1955,6 +2021,8 @@ class BrainApiClient:
                     timeout=asyncio_timeout
                 )
                 self.rate_limiter.observe(bucket, response)
+                if method.upper() == 'POST' and absolute_url.rstrip('/').endswith('/simulations'):
+                    self._observe_sim_quota(response)
                 return response
             except asyncio.TimeoutError:
                 self.log(f"Request asyncio timeout for {method} {absolute_url} after {asyncio_timeout}s", "ERROR")
@@ -7939,6 +8007,48 @@ def _neg_date(value):
     return tuple(-int(p) for p in str(value or "0-0-0").split("-")[:3] if p.isdigit()) or (0,)
 
 
+def _with_sim_quota(result):
+    """Attach the latest daily simulation quota reading to a dict result."""
+    try:
+        q = brain_client.sim_quota_status()
+    except Exception:
+        q = None
+    if q and isinstance(result, dict):
+        return {**result, "sim_quota": q}
+    return result
+
+
+def _underutilized_facet(row):
+    v = row.get("underutilized")
+    return "unknown" if v is None else ("true" if v else "false")
+
+
+def _filter_underutilized(obj, want: Optional[bool]):
+    """Keep only rows whose platform ``underutilized`` flag equals ``want``."""
+    if want is None:
+        return obj
+    payload, w = _unwrap_result(obj)
+    if not isinstance(payload, dict) or "results" not in payload:
+        return obj
+    rows = [r for r in payload.get("results", []) if isinstance(r, dict)]
+    unknown = sum(1 for r in rows if r.get("underutilized") is None)
+    kept = [r for r in rows if r.get("underutilized") is not None and bool(r.get("underutilized")) == bool(want)]
+    payload = {**payload, "results": kept, "count": len(kept),
+               "underutilized_filter": bool(want)}
+    if unknown:
+        payload["underutilized_unknown_dropped"] = unknown
+    return _rewrap(payload, w)
+
+
+def _note_underutilized_unknown(out, raw, refresh_hint):
+    unknown = sum(1 for r in raw if r.get("underutilized") is None)
+    if unknown:
+        out["underutilized_unknown"] = unknown
+        out["underutilized_hint"] = (
+            f"{unknown} row(s) come from a catalogue stored before the platform added the "
+            f"`underutilized` flag; refresh with {refresh_hint} to read it.")
+
+
 def _slim_datafields(obj, limit: int = 50, offset: int = 0, sort: str = "userCount"):
     payload, w = _unwrap_result(obj)
     if not isinstance(payload, dict) or "results" not in payload:
@@ -7959,6 +8069,10 @@ def _slim_datafields(obj, limit: int = 50, offset: int = 0, sort: str = "userCou
                # dateCreated is how you tell that a field is newly published; it
                # was previously dropped here, so callers could not see freshness.
                "dateCreated": f.get("dateCreated"),
+               # Platform flag: simulations that use only underutilized fields
+               # do not consume the daily simulation quota (from 2026-12-09).
+               "underutilized": f.get("underutilized"),
+               **({"themes": f.get("themes")} if f.get("themes") else {}),
                "description": _truncate(f.get("description"), 160)}
               for f in window]
 
@@ -7976,8 +8090,10 @@ def _slim_datafields(obj, limit: int = 50, offset: int = 0, sort: str = "userCou
             # How many fields nobody is using yet. The default sort buries these
             # at the bottom, so surface the size of that tail explicitly.
             "userCount": _usercount_bucket,
+            "underutilized": _underutilized_facet,
         }),
     }
+    _note_underutilized_unknown(out, raw, "sync_platform_cache(scope='datafields_full', region=..., universe=..., delay=..., confirm=True)")
     if total > offset + len(fields):
         out["next_offset"] = offset + len(fields)
         out["note"] = (f"Showing {len(fields)} of {total} matching fields (sorted by {sort}). "
@@ -8031,6 +8147,8 @@ def _slim_datasets(obj, limit: int = 40, offset: int = 0, sort: str = "valueScor
                    "valueScore": d.get("valueScore"), "pyramidMultiplier": d.get("pyramidMultiplier"),
                    # dateUpdated is the dataset-level "new data landed" signal.
                    "dateUpdated": d.get("dateUpdated"),
+                   "underutilized": d.get("underutilized"),
+                   **({"themes": d.get("themes")} if d.get("themes") else {}),
                    "description": _truncate(d.get("description"), 200)})
 
     out = {
@@ -8043,8 +8161,10 @@ def _slim_datasets(obj, limit: int = 40, offset: int = 0, sort: str = "valueScor
             "category": lambda d: (d.get("category") or {}).get("id") if isinstance(d.get("category"), dict) else None,
             "subcategory": lambda d: (d.get("subcategory") or {}).get("id") if isinstance(d.get("subcategory"), dict) else None,
             "dateUpdated": lambda d: d.get("dateUpdated"),
+            "underutilized": _underutilized_facet,
         }),
     }
+    _note_underutilized_unknown(out, raw, "sync_platform_cache(scope='datasets', region=..., universe=..., delay=...)")
     if total > offset + len(ds):
         out["next_offset"] = offset + len(ds)
         out["note"] = (f"Showing {len(ds)} of {total} datasets (sorted by {sort}). "
@@ -8436,7 +8556,7 @@ async def create_simulation(
             await brain_client.create_simulation(sim_data, reuse_existing=reuse_existing))
         if normalized_mode == "QUICK":
             result = _annotate_quick_mode(result)
-        return result
+        return _with_sim_quota(result)
     except Exception as e:
         extra_info = ""
         error_msg = str(e)
@@ -8475,6 +8595,7 @@ async def get_datasets(
     sort: str = "valueScore",
     limit: int = 40,
     offset: int = 0,
+    underutilized: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
     Get available datasets for research.
@@ -8497,6 +8618,10 @@ async def get_datasets(
               | -dateUpdated (newest first) | dateUpdated | id
         limit: Rows to return (default 40)
         offset: Row offset for paging; the response carries next_offset
+        underutilized: True = only datasets the platform flags `underutilized`
+            (simulations using only underutilized fields do not consume the daily
+            simulation quota); False = only the others; None (default) = all.
+            Every row carries the flag and the facets count it.
 
     Returns:
         {count, returned, results, facets, next_offset?}
@@ -8504,6 +8629,7 @@ async def get_datasets(
     try:
         data = await brain_client.get_datasets(category, region, delay, universe, theme, search)
         data = _filter_by_date(data, 'dateUpdated', since)
+        data = _filter_underutilized(data, underutilized)
         return _slim_datasets(data, limit=limit, offset=offset, sort=sort)
     except Exception as e:
         return {"error": f"An unexpected error occurred: {str(e)}"}
@@ -8521,6 +8647,7 @@ async def get_datafields(
     sort: str = "userCount",
     limit: int = 50,
     offset: int = 0,
+    underutilized: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
     Get available data fields for alpha construction.
@@ -8567,6 +8694,9 @@ async def get_datafields(
               | dateCreated | id
         limit: Rows to return (default 50)
         offset: Row offset for paging; the response carries next_offset
+        underutilized: True = only fields the platform flags `underutilized`
+            (a simulation whose fields are all underutilized does not consume the
+            daily simulation quota); False = only the others; None = all.
 
     Returns:
         {count, returned, results, facets, next_offset?}
@@ -8577,6 +8707,7 @@ async def get_datafields(
         data = await brain_client.get_datafields(
             instrument_type, region, delay, universe, theme, dataset_id, data_type, search, filter_sharpe)
         data = _filter_by_date(data, 'dateCreated', since)
+        data = _filter_underutilized(data, underutilized)
         return _slim_datafields(data, limit=limit, offset=offset, sort=sort)
     except Exception as e:
         return {"error": f"An unexpected error occurred: {str(e)}"}
@@ -10047,7 +10178,7 @@ async def create_multi_simulation(
         result = _slim_multisim(await _wait_for_multisimulation_completion(location, len(alpha_expressions)))
         if normalized_mode == "QUICK" and isinstance(result, dict) and not _is_error(result):
             result = {**result, "simulation_mode": "QUICK", "quick_mode_note": _QUICK_MODE_NOTE}
-        return result
+        return _with_sim_quota(result)
         
     except Exception as e:
         return {"error": f"Error creating multisimulation: {str(e)}"}
@@ -10260,12 +10391,12 @@ async def submit_multi_simulation(
         response = await brain_client._request(
             'POST', f"{brain_client.base_url}/simulations", json=payload)
         if response.status_code == 429:
-            return {
+            return _with_sim_quota({
                 "error": "RATE_LIMITED",
                 "status_code": 429,
                 "retry_after": response.headers.get("Retry-After"),
                 "details": response.text[:500],
-            }
+            })
         if response.status_code != 201:
             return {
                 "error": f"Failed to create multisimulation. Status: {response.status_code}",
@@ -10282,6 +10413,7 @@ async def submit_multi_simulation(
             "n_expressions": len(alpha_expressions),
             "simulation_mode": normalized_mode,
             **({"quick_mode_note": _QUICK_MODE_NOTE} if normalized_mode == "QUICK" else {}),
+            **({"sim_quota": q} if (q := brain_client.sim_quota_status()) else {}),
         }
     except Exception as e:
         return {"error": f"Error submitting multisimulation: {str(e)}"}
@@ -11243,6 +11375,7 @@ async def get_api_traffic_status() -> Dict[str, Any]:
     the bottleneck.
     """
     out: Dict[str, Any] = {
+        'sim_quota': brain_client.sim_quota_status(include_stale=True),
         'rate_limits': brain_client.rate_limiter.snapshot(),
         'max_concurrency': brain_client._max_concurrency,
         'auth_cached_for_seconds': round(
@@ -11287,6 +11420,26 @@ async def get_api_traffic_status() -> Dict[str, Any]:
     except Exception:
         pass
     return out
+
+
+@mcp.tool()
+async def get_simulation_quota() -> Dict[str, Any]:
+    """Remaining daily simulation quota, as the platform last reported it.
+
+    The platform sends ``x-ratelimit-remaining`` / ``x-ratelimit-limit`` on
+    every POST /simulations; this server records the latest reading (shared by
+    every process through Redis). No request is sent here. ``stale`` is true
+    when the reading is from an earlier platform day (US Eastern), i.e. the
+    quota has reset since. ``charged`` says whether the last POST consumed
+    quota: a simulation whose fields are all `underutilized` does not.
+    Simulation tools also return this as ``sim_quota``.
+    """
+    q = brain_client.sim_quota_status(include_stale=True)
+    if not q:
+        return {"sim_quota": None,
+                "note": "No simulation POST observed yet by this server; "
+                        "the next simulation records the quota."}
+    return {"sim_quota": q}
 
 
 @mcp.tool()

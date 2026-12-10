@@ -394,6 +394,18 @@ QUICK 的返回带 `simulation_mode: "QUICK"` 和 `quick_mode_note`，避免下�
 
 术语表是一篇几乎不变的文章，此前每次调用都要拉起一个无头浏览器，现已永久存盘。帖子正文写定后不变、评论增长缓慢，按 `FORUM_POST_TTL_SECONDS`（默认 24h）缓存，`force_refresh=true` 可强制回源。
 
+### 每日回测额度与 underutilized 标记
+
+- **回测额度**：平台在每次 `POST /simulations` 的响应头里给出当天的回测额度 `x-ratelimit-remaining` / `x-ratelimit-limit`（例如 5000）。服务记下最近一次读数，存在 Redis 里，所有进程共用。
+  - 回测类工具（`create_simulation`、`create_multi_simulation`、`submit_multi_simulation`）的结果都附带 `sim_quota`。
+  - `get_simulation_quota` 直接读最近一次读数，不发请求。`get_api_traffic_status` 也包含这项。
+  - `stale=true` 表示读数来自之前的平台日（按美东时间），额度在那之后已经重置。
+  - `charged` 表示上一次 POST 是否扣了额度。
+- **underutilized**：平台给数据集和字段都加了 `underutilized` 标记。回测只用带这个标记的字段时，不扣每日额度。
+  - `get_datasets` 和 `get_datafields` 的每一行都带这个标记（有的话还带 `themes`），facets 里也统计了 true/false/unknown 的数量。
+  - 两个工具都新增了 `underutilized=True/False` 参数，用来筛选。
+  - 平台加这个标记之前存下的目录读不到它，会显示为 `unknown`，结果里会提示用 `sync_platform_cache` 刷新。
+
 ### 数据目录的完整性（重要）
 
 `/data-fields` 的**无过滤窗口硬性截断在 10000 行**，而且 `count` 也在 10000 饱和，所以从返回值上看不出被截断：
