@@ -20,6 +20,9 @@ SPC platform rules:
 Every write defaults to dry_run=True and returns the plan; pass dry_run=False to write.
 """
 import asyncio
+import hashlib
+import json
+import time
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 SCOPE_POINTS = 100_000
@@ -134,7 +137,12 @@ class OsmosisSpcClient:
     async def _patch(self, path: str, body: Dict[str, Any], op: str) -> Tuple[int, Any]:
         await self.c.ensure_authenticated()
         for attempt in range(6):
-            r = await self.c._request("PATCH", f"{self.c.base_url}{path}", json=body)
+            try:
+                r = await self.c._request("PATCH", f"{self.c.base_url}{path}", json=body)
+            except (TimeoutError, ConnectionError) as e:
+                # The reply is lost, the write may have happened. It is not sent
+                # again; the caller reads the value back to find out.
+                return 0, {"error": f"{op}: no reply ({e}); not sent again"}
             if r.status_code == 401:
                 self.c._auth_validated_until = 0.0
                 await self.c.ensure_authenticated()
@@ -242,21 +250,55 @@ class OsmosisSpcClient:
                                   "note": "points lock Sunday 23:59 US Eastern and take effect the Monday eight days later"}
         if dry_run:
             return result
-        applied = []
-        for c in changes:
-            status, resp = await self._patch(f"/alphas/{c['alpha_id']}", {"osmosisPoints": c["new"]}, f"points {c['alpha_id']}")
-            back = None
-            try:
-                back = (await self.osmosis_get(c["alpha_id"])).get("osmosisPoints") or None
-            except Exception as e:
-                back = f"verify read failed: {e}"
-            applied.append(dict(c, http=status, verified=back, ok=(status < 300 and back == c["new"]),
-                                response=None if status < 300 else resp))
-            if status >= 300:
-                break                                   # stop on the first failed write
-        result["applied"] = applied
-        result["all_ok"] = bool(applied) and all(a["ok"] for a in applied) and len(applied) == len(changes)
+        if not changes:
+            return dict(result, applied=[], all_ok=not errors, note="already as requested")
+
+        # A move is a decrease on one alpha and an increase on another. The server
+        # finishes it even if the caller gives up in between.
+        digest = hashlib.sha1(json.dumps(target, sort_keys=True).encode()).hexdigest()[:12]
+        record = {"write": "osmosis_points", "target": target, "started_at": time.time(),
+                  "state": "running", "applied": []}
+        key = f"osmosis:{digest}"
+        if key not in self.c._bg_tasks:
+            self.c.recent_writes.append(record)
+        try:
+            result.update(await self.c._join_background(
+                key, lambda: self._apply_points(changes, record), self.c._tool_wait_seconds))
+        except Exception as e:
+            if type(e).__name__ != "StillRunning":
+                raise
+            result.update(status="pending", all_ok=None, message=(
+                "The write goes on in the server. See recent_writes in get_api_traffic_status, or read the "
+                "points back. Calling again with the same points is safe: it only sends what still differs."))
         return result
+
+    async def _apply_points(self, changes: List[Dict[str, Any]], record: Dict[str, Any]) -> Dict[str, Any]:
+        applied = record["applied"]
+        try:
+            for c in changes:
+                status, resp = await self._patch(f"/alphas/{c['alpha_id']}", {"osmosisPoints": c["new"]}, f"points {c['alpha_id']}")
+                verified = True
+                try:
+                    back = (await self.osmosis_get(c["alpha_id"])).get("osmosisPoints") or None
+                except Exception as e:
+                    verified, back = False, f"verify read failed: {e}"
+                # What the platform now holds decides, not whether its reply arrived.
+                ok = verified and back == c["new"] and (status == 0 or status < 300)
+                applied.append(dict(c, http=status, verified=back, ok=ok,
+                                    response=None if 0 < status < 300 else resp))
+                if not ok:
+                    break                               # stop on the first write not proven done
+        except BaseException as e:
+            record["state"] = f"interrupted: {type(e).__name__}: {e}"
+            raise
+        all_ok = len(applied) == len(changes) and all(a["ok"] for a in applied)
+        record["state"] = "done" if all_ok else "incomplete"
+        record["finished_at"] = time.time()
+        out: Dict[str, Any] = {"applied": applied, "all_ok": all_ok}
+        if not all_ok:
+            out["not_applied"] = [c["alpha_id"] for c in changes[len(applied):]]
+            out["message"] = "Stopped at a write that is not proven done; read the points back before going on."
+        return out
 
     async def osmosis_clear(self, alpha_ids: Optional[List[str]] = None, region: Optional[str] = None,
                             delay: Optional[int] = None, all_scopes: bool = False, dry_run: bool = True) -> Dict[str, Any]:

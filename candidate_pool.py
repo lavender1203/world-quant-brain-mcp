@@ -395,7 +395,7 @@ async def fetch_production_correlation(
 
 
 async def fetch_self_correlation(client: Any, alpha_id: str) -> Dict[str, Any]:
-    """Local self correlation against the whole submitted-OS pool (PPACs included)."""
+    """Local self correlation with the submitted alphas of the region (the platform's pool)."""
     data = await client.check_self_correlation(
         alpha_id, threshold=DEFAULT_SELF_THRESHOLD, correlation_type="self"
     )

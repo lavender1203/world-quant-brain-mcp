@@ -51,6 +51,16 @@ class FakeResp:
 
 class FakeClient:
     """Mimics the parts of BrainApiClient the module uses."""
+    _tool_wait_seconds = 5
+    _bg_tasks: dict = {}
+
+    @property
+    def recent_writes(self):
+        return self.__dict__.setdefault("_writes", [])
+
+    async def _join_background(self, key, factory, wait):
+        return await factory()
+
     base_url = "https://x"
 
     def __init__(self, alphas, spc=None):

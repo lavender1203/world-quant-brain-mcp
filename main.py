@@ -45,6 +45,9 @@ from labs_functions import labs_client
 # Candidate-pool management (submission queue + pyramid coverage + correlation safety)
 import candidate_pool as cpool
 
+import net_transport
+from correlation_jobs import CorrelationJobs
+
 # Configure logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -1241,6 +1244,10 @@ class EndpointRateLimiter:
         return out
 
 
+class StillRunning(Exception):
+    """A background task did not finish within the caller's wait; it goes on."""
+
+
 class BrainApiClient:
     """WorldQuant BRAIN API client with comprehensive functionality."""
     
@@ -1276,7 +1283,6 @@ class BrainApiClient:
         self.auth_credentials = None
         self.is_authenticating = False
         self._max_concurrency = int(os.environ.get("BRAIN_MAX_CONCURRENCY", "8"))
-        self._request_semaphore = asyncio.Semaphore(self._max_concurrency)
         # Requests are paced per endpoint family from the platform's own
         # RateLimit headers; the semaphore only bounds in-flight sockets.
         try:
@@ -1353,9 +1359,12 @@ class BrainApiClient:
             self._brain_correlation_busy_retry_after_seconds = 180
         # Allow timeout override via env (e.g., API_SETTINGS_TIMEOUT)
         try:
-            self._default_timeout_seconds = int(os.environ.get("API_SETTINGS_TIMEOUT", "30"))
+            # Longest silence tolerated on an ordinary call. Work that really takes
+            # long (correlation, submission) has its own limits in _lane_policy, so
+            # this never needs to be an hour; larger values are capped.
+            self._default_timeout_seconds = max(5, min(600, int(os.environ.get("API_SETTINGS_TIMEOUT", "180"))))
         except Exception:
-            self._default_timeout_seconds = 30
+            self._default_timeout_seconds = 180
         self._create_simulation_semaphore = asyncio.Semaphore(int(os.environ.get("BRAIN_CREATE_SIMULATION_MAX_CONCURRENCY", "6")))
         try:
             self._forum_rate_limit_seconds = max(0, int(os.environ.get("FORUM_RATE_LIMIT_SECONDS", "0")))
@@ -1416,15 +1425,20 @@ class BrainApiClient:
         except Exception:
             self._alpha_details_max_age = 604800
         
-        # Configure session. The default HTTPAdapter pool holds only 10
-        # connections; with concurrent requests a smaller pool silently discards
-        # and re-establishes sockets, paying a TLS handshake per call.
-        _pool = max(10, self._max_concurrency * 2)
-        _adapter = requests.adapters.HTTPAdapter(
-            pool_connections=_pool, pool_maxsize=_pool, max_retries=0
-        )
-        self.session.mount('https://', _adapter)
-        self.session.mount('http://', _adapter)
+        # Every platform call goes through a lane with its own threads and limit,
+        # so slow work cannot starve ordinary queries (see net_transport).
+        self.transport = net_transport.Transport(
+            net_transport.mount(self.session, max(10, self._max_concurrency * 2) + 16),
+            {'general': self._max_concurrency, 'auth': 2, 'slow': 2, 'submit': 2, 'bulk': 3})
+        self._bg_tasks: Dict[str, asyncio.Task] = {}
+        self._bg_progress: Dict[str, str] = {}
+        self.recent_writes: deque = deque(maxlen=20)
+        self._auth_failure: Tuple[float, Optional[Exception]] = (0.0, None)
+        self._os_pnl_pool_missing: Dict[str, Dict[str, List[str]]] = {}
+        self._os_pool_members: Dict[str, Dict[str, Any]] = {}
+        self._datafield_pages: Dict[str, Dict[int, Any]] = {}
+        self._submit_retry_seconds = 120.0
+        self._submit_verify_waits = (0, 5, 15, 40, 60)
         self.session.headers.update({
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
         })
@@ -1455,7 +1469,9 @@ class BrainApiClient:
                 port=redis_port,
                 db=0,
                 decode_responses=True,
-                socket_connect_timeout=5
+                socket_connect_timeout=5,
+                # Redis is called on the event loop: a silent one must not freeze it.
+                socket_timeout=10
             )
             # Test connection
             self.redis_client.ping()
@@ -1991,61 +2007,119 @@ class BrainApiClient:
                                'the quota has reset since. The next simulation POST refreshes it.')
         return rec
 
-    async def _request(self, method: str, url: str, **kwargs) -> requests.Response:
-        """Run blocking requests I/O in a worker thread to avoid blocking the asyncio event loop.
+    def _lane_policy(self, method: str, url: str) -> Tuple[str, List[float]]:
+        """(lane, silence tolerated on each successive attempt) for a call.
 
-        Requests are paced by ``self.rate_limiter`` using the platform's own
-        RateLimit headers, so concurrent callers stay inside BRAIN's per-family
-        quotas instead of generating 429s and retry traffic. ``requests.Session``
-        is used concurrently here on purpose: connection pooling and the cookie
-        jar are only mutated during authentication, which holds ``_auth_lock``.
+        An unanswered GET is asked again on a NEW connection with more patience, so
+        a dead connection costs seconds while a genuinely slow answer still gets
+        the full limit. Writes get a single attempt: repeating one whose reply was
+        lost could do it twice.
         """
+        path = urlparse(url).path
+        limit = float(self._default_timeout_seconds)
+        if path.startswith('/authentication'):
+            return 'auth', [10.0, 20.0] if method == 'GET' else [30.0]
+        if '/correlations/' in path:
+            return 'slow', [limit]
+        if path.endswith('/submit'):
+            return 'submit', [300.0]
+        lane = 'bulk' if path.startswith('/consultant/boards') else 'general'
+        if method != 'GET':
+            return lane, [limit]
+        # Seen live: about 1 GET in 20 is never answered, the others take seconds.
+        return lane, [min(25.0, limit), min(60.0, limit), limit]
+
+    async def _request(self, method: str, url: str, **kwargs) -> requests.Response:
+        """Send one platform call; raises TimeoutError / ConnectionError.
+
+        Paced by ``self.rate_limiter`` from the platform's own RateLimit headers.
+        GETs survive dropped and unanswered connections by themselves, and a 401
+        refreshes the login once and repeats the call (a 401 was not executed).
+        """
+        method = method.upper()
         absolute_url = self._to_absolute_url(url)
-        timeout = kwargs.pop("timeout", self._default_timeout_seconds)
-        # Add extra buffer for asyncio timeout to catch stuck threads
-        asyncio_timeout = timeout + 10
+        lane, reads = self._lane_policy(method, absolute_url)
+        explicit = kwargs.pop("timeout", None)
+        if explicit is not None:
+            reads = [float(explicit)]
+        is_auth = lane == 'auth'
+        drops = attempt = 0
+        relogged = False
+        unsure = '' if method == 'GET' else (
+            f'. The {method} got no reply and may have been carried out; it was not repeated. Check before repeating it.')
 
-        bucket = await self.rate_limiter.acquire(absolute_url)
-
-        async with self._request_semaphore:
+        while True:
+            bucket = await self.rate_limiter.acquire(absolute_url)
+            token = self.session.cookies.get('t')
             try:
-                # Wrap asyncio.to_thread with wait_for to prevent infinite hangs
-                response = await asyncio.wait_for(
-                    asyncio.to_thread(
-                        self.session.request,
-                        method,
-                        absolute_url,
-                        timeout=timeout,
-                        **kwargs,
-                    ),
-                    timeout=asyncio_timeout
-                )
-                self.rate_limiter.observe(bucket, response)
-                if method.upper() == 'POST' and absolute_url.rstrip('/').endswith('/simulations'):
-                    self._observe_sim_quota(response)
-                return response
-            except asyncio.TimeoutError:
-                self.log(f"Request asyncio timeout for {method} {absolute_url} after {asyncio_timeout}s", "ERROR")
-                raise TimeoutError(f"Request timed out after {asyncio_timeout}s")
+                response = await self.transport.send(
+                    lane, method, absolute_url, read_timeout=reads[attempt], **kwargs)
             except asyncio.CancelledError:
                 self.log(f"Request cancelled for {method} {absolute_url}", "WARNING")
                 raise
             except requests.Timeout as e:
-                self.log(f"Request timeout for {method} {absolute_url}: {str(e)}", "ERROR")
-                raise TimeoutError(f"Request timed out after {timeout}s") from e
-            except requests.ConnectionError as e:
-                self.log(f"Connection error for {method} {absolute_url}: {str(e)}", "ERROR")
-                raise ConnectionError(f"Failed to connect to {absolute_url}") from e
-            except requests.HTTPError as e:
-                self.log(f"HTTP error for {method} {absolute_url}: {str(e)}", "ERROR")
-                raise
+                self.log(f"Request timeout for {method} {absolute_url} (waited {reads[attempt]:.0f}s): {e}", "ERROR")
+                if attempt + 1 < len(reads):
+                    attempt += 1
+                    self.transport.counters['retries'] += 1
+                    continue
+                raise TimeoutError(f"No answer from {absolute_url} within {reads[attempt]:.0f}s" + unsure) from e
+            except (requests.ConnectionError, requests.exceptions.ChunkedEncodingError) as e:
+                self.log(f"Connection error for {method} {absolute_url}: {e}", "ERROR")
+                if method == 'GET' and drops < 2:
+                    drops += 1
+                    self.transport.counters['retries'] += 1
+                    await asyncio.sleep(0.5 * 3 ** (drops - 1))
+                    continue
+                raise ConnectionError(f"Failed to connect to {absolute_url}" + unsure) from e
+
+            self.rate_limiter.observe(bucket, response)
+            if method == 'POST' and absolute_url.rstrip('/').endswith('/simulations'):
+                self._observe_sim_quota(response)
+            if not is_auth and response.status_code == 401 and not relogged:
+                relogged = True
+                if await self._relogin_after_401(token):
+                    continue
+            elif not is_auth and response.status_code < 300 and token \
+                    and token == self.session.cookies.get('t') \
+                    and not urlparse(absolute_url).path.startswith('/events'):
+                # The platform just accepted this login, so no separate check is
+                # due. (/events answers 200 even to an expired login.)
+                self._auth_validated_until = time.time() + self._auth_check_ttl_seconds
+            return response
+
+    async def _relogin_after_401(self, token: Optional[str]) -> bool:
+        """Refresh the login a call was refused with; True when there is a new one."""
+        if self.session.cookies.get('t') == token:
+            self._auth_validated_until = 0.0
+            try:
+                await self.ensure_authenticated()
             except Exception as e:
-                # Catch other unexpected errors (e.g., RemoteDisconnected wrapped in other exceptions)
-                error_str = str(e)
-                if "RemoteDisconnected" in error_str or "Connection aborted" in error_str:
-                    self.log(f"Remote disconnected for {method} {absolute_url}: {error_str}", "ERROR")
-                    raise ConnectionError(f"Remote server disconnected: {absolute_url}") from e
-                raise
+                self.log(f"Login refresh after 401 failed: {e}", "ERROR")
+                return False
+        return bool(self.session.cookies.get('t')) and self.session.cookies.get('t') != token
+
+    async def _join_background(self, key: str, factory, wait: float):
+        """Result of the background task ``key``, started if it is not running.
+
+        The task belongs to the server: a caller that gives up does not stop it, and
+        a second caller joins it. Raises StillRunning when ``wait`` runs out.
+        """
+        task = self._bg_tasks.get(key)
+        if task is None:
+            task = asyncio.create_task(factory())
+            self._bg_tasks[key] = task
+
+            def _drop(t):
+                self._bg_tasks.pop(key, None)
+                self._bg_progress.pop(key, None)
+                if not t.cancelled() and t.exception():
+                    self.log(f"[background] {key} failed: {t.exception()}", "WARNING")
+            task.add_done_callback(_drop)
+        done, _ = await asyncio.wait({task}, timeout=wait)
+        if not done:
+            raise StillRunning(self._bg_progress.get(key, ''))
+        return task.result()
 
     @staticmethod
     def _recordset_retry_after(response: Optional[requests.Response], fallback: float) -> float:
@@ -2161,17 +2235,16 @@ class BrainApiClient:
     async def _authenticate_unlocked(self, email: str, password: str) -> Dict[str, Any]:
         """Authenticate while ``_auth_lock`` is already held."""
         self.log("🔐 Starting Authentication process...", "INFO")
-        auth_timeout = self._default_timeout_seconds + 10  # Extra buffer for asyncio timeout
         
         try:
             # Store credentials for potential re-authentication
             self.auth_credentials = {'email': email, 'password': password}
             self._auth_validated_until = 0.0
             
-            # Clear any existing session data (quick operation, no lock needed for this)
-            self.session.cookies.clear()
-            self.session.auth = None
-            self._self_user_id = None
+            # Log in on a separate session: calls in flight keep the old login until
+            # the new one is there.
+            login = net_transport.mount(requests.Session(), 2)
+            login.headers.update(self.session.headers)
             
             # Create Basic Authentication header (base64 encoded credentials)
             import base64
@@ -2183,21 +2256,24 @@ class BrainApiClient:
                 'Authorization': f'Basic {encoded_credentials}'
             }
             
-            # Use a direct thread call with timeout, no nested locks
-            try:
-                response = await asyncio.wait_for(
-                    asyncio.to_thread(
-                        self.session.request,
-                        'POST',
-                        'https://api.worldquantbrain.com/authentication',
-                        headers=headers,
-                        timeout=self._default_timeout_seconds,
-                    ),
-                    timeout=auth_timeout
-                )
-            except asyncio.TimeoutError:
-                self.log(f"❌ Authentication request timed out after {auth_timeout}s", "ERROR")
-                raise TimeoutError(f"Authentication timed out after {auth_timeout}s")
+            for login_attempt in range(3):
+                try:
+                    response = await self.transport.send(
+                        'auth', 'POST', f"{self.base_url}/authentication",
+                        read_timeout=30.0, session=login, headers=headers)
+                    break
+                except requests.Timeout:
+                    if login_attempt >= 1:
+                        raise asyncio.TimeoutError()
+                except requests.ConnectionError:
+                    if login_attempt >= 2:
+                        raise
+                    await asyncio.sleep(0.5 * 3 ** login_attempt)
+            if response.status_code in (201, 401):
+                self.session.cookies.clear()
+                self.session.cookies.update(login.cookies)
+                self.session.auth = None
+                self._self_user_id = None
 
             # Check for successful authentication (status code 201)
             if response.status_code == 201:
@@ -2381,6 +2457,11 @@ class BrainApiClient:
             jwt_token = self.session.cookies.get('t')
             if jwt_token and time.time() < self._auth_validated_until:
                 return
+            failed_at, failure = self._auth_failure
+            if failure is not None and time.time() - failed_at < 10:
+                # Everybody queued behind a failed login shares its outcome instead
+                # of repeating it one after the other.
+                raise RuntimeError(f"Login failed a moment ago: {failure}")
 
             # Shared login (2026-11-28): a fresh process (every `docker exec mcp python -` helper is one) used to log
             # in on its own; under load the platform answered 429 to /authentication. Reuse the JWT another process
@@ -2403,7 +2484,11 @@ class BrainApiClient:
                     else:
                         self.log(f"⚠️ Unexpected status code during auth check: {response.status_code}", "WARNING")
                 except (TimeoutError, ConnectionError) as e:
-                    self.log(f"❌ Network error checking authentication: {str(e)}", "ERROR")
+                    # No answer says nothing about the login. Keep it and carry on:
+                    # if it did expire, the next call gets a 401 and refreshes it.
+                    self.log(f"❌ Network error checking authentication, keeping the login: {str(e)}", "ERROR")
+                    self._auth_validated_until = time.time() + 30
+                    return
 
             self._auth_validated_until = 0.0
             if not self.auth_credentials:
@@ -2417,7 +2502,12 @@ class BrainApiClient:
                 self.auth_credentials = {'email': email, 'password': password}
 
             self.log("🔄 Re-authenticating...", "INFO")
-            await self._authenticate_unlocked(self.auth_credentials['email'], self.auth_credentials['password'])
+            try:
+                await self._authenticate_unlocked(self.auth_credentials['email'], self.auth_credentials['password'])
+            except Exception as e:
+                self._auth_failure = (time.time(), e)
+                raise
+            self._auth_failure = (0.0, None)
             try:
                 self._shared_jwt_put(self.session.cookies.get('t'))
             except Exception:
@@ -3023,6 +3113,30 @@ class BrainApiClient:
             self.log(f"Failed to get datasets: {str(e)}", "ERROR")
             raise
     
+    async def get_datafields_joined(self, instrument_type: str, region: str, delay: int, universe: str,
+                                    theme: str, dataset_id: Optional[str], data_type: str,
+                                    search: Optional[str], filter_sharpe: bool) -> Dict[str, Any]:
+        """get_datafields for tool calls: a whole-catalogue sweep outlives the caller.
+
+        Without a dataset the first query reads up to 200 pages at 30 a minute, far
+        longer than a tool call lasts. It runs in the server; later calls join it and,
+        once it is stored, answer from disk.
+        """
+        if not dataset_id:
+            try:
+                await self._join_background(
+                    f"datafields:{region}:{universe}:{delay}:{data_type}",
+                    lambda: self.get_datafields(instrument_type, region, delay, universe, theme, None,
+                                                data_type, None, False),
+                    self._tool_wait_seconds)
+            except StillRunning as e:
+                return {'status': 'pending', 'retry_after': 60, 'progress': str(e),
+                        'message': (f"The {region}/{universe} field catalogue is being read for the first time "
+                                    f"({e}). It goes on in the server: repeat this call later, nothing is lost. "
+                                    "With a dataset_id the answer comes at once and is complete.")}
+        return await self.get_datafields(instrument_type, region, delay, universe, theme, dataset_id,
+                                         data_type, search, filter_sharpe)
+
     async def get_datafields(self, instrument_type: str = "EQUITY", region: str = "USA",
                             delay: int = 1, universe: str = "TOP3000", theme: str = "false",
                             dataset_id: Optional[str] = None, data_type: str = "",
@@ -3226,6 +3340,10 @@ class BrainApiClient:
             offset = 0
             limit = 50
             total_count = None
+            # Pages survive a failed sweep, so the next one goes on where it stopped.
+            pages = self._datafield_pages.setdefault(cache_key, {})
+            if force_refresh:
+                pages.clear()
             
             while True:
                 params = {
@@ -3243,18 +3361,22 @@ class BrainApiClient:
                 if dataset_id:
                     params['dataset.id'] = dataset_id
                 
-                data = await self._request_json_with_retries(
-                    'GET',
-                    f"{self.base_url}/data-fields",
-                    params=params,
-                    op_name=f"get_datafields(offset={offset})",
-                )
+                data = pages.get(offset)
+                if data is None:
+                    data = pages[offset] = await self._request_json_with_retries(
+                        'GET',
+                        f"{self.base_url}/data-fields",
+                        params=params,
+                        op_name=f"get_datafields(offset={offset})",
+                    )
                 
                 results = data.get('results', [])
                 # Pacing is handled by self.rate_limiter, which learns the real
                 # quota (currently 1/s + 30/min on this endpoint) from response
                 # headers instead of guessing with a fixed sleep.
                 all_results.extend(results)
+                self._bg_progress[f"datafields:{region}:{universe}:{delay}:{data_type}"] = (
+                    f"{len(all_results)}/{data.get('count')} fields")
                 
                 if total_count is None:
                     total_count = data.get('count', 0)
@@ -3284,6 +3406,7 @@ class BrainApiClient:
             # record of that emptiness would be far worse than a TTL'd one.
             if all_results:
                 await self.store.put('datafields', cache_key, complete_data, key_params=cache_params)
+            self._datafield_pages.pop(cache_key, None)
 
             if search:
                 ranked = await self._fts_filter(all_results, search, region, universe, delay)
@@ -3896,6 +4019,15 @@ class BrainApiClient:
             seen.add(key)
             configs.append({'instrumentType': instrument, 'region': region,
                             'universe': universe, 'delay': delay})
+        try:
+            recorded = json.loads(BrainApiClient._sc_configs_file().read_text())
+        except (OSError, ValueError):
+            recorded = []
+        for instrument, region, universe, delay in recorded:
+            if (instrument, region, universe, delay) not in seen:
+                seen.add((instrument, region, universe, delay))
+                configs.append({'instrumentType': instrument, 'region': region,
+                                'universe': universe, 'delay': delay})
         return configs
 
     def _catalogue_snapshot(self) -> Dict[str, Any]:
@@ -4434,14 +4566,38 @@ class BrainApiClient:
             ],
         }
 
+    async def _is_submitted(self, alpha_id: str, waits=(0,)) -> Optional[bool]:
+        """Whether the platform has the alpha as submitted; None if it cannot be read.
+
+        ``waits`` are the pauses before each look: the alpha record can lag a little
+        behind the end of the submission check.
+        """
+        known: Optional[bool] = None
+        for wait in waits:
+            await asyncio.sleep(wait)
+            try:
+                details = await self.get_alpha_details(alpha_id, force_refresh=True)
+            except Exception as e:
+                self.log(f"Could not read back {alpha_id} after submitting: {e}", "WARNING")
+                continue
+            known = bool(details.get('stage') == 'OS' or details.get('dateSubmitted'))
+            if known:
+                self._invalidate_os_list_cache(f"alpha {alpha_id} submitted")
+                return True
+        return known
+
     async def submit_alpha(self, alpha_id: str, state: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Submit an alpha for production and wait for the platform-side check to finish.
 
         Implements the correct submit flow from submit.py:
         1. POST to /alphas/{alpha_id}/submit
         2. If response has Retry-After header, switch to GET polling until no more retry-after
-        3. Non-200/403 responses retry after 2 minutes
-        4. Parses response JSON to check IS checks for ALREADY_SUBMITTED and FAILs
+        3. Any answer that does not carry a check result (403, 404, empty) is settled by
+           reading the alpha back: the platform removes /submit once the submission is
+           done, so a poll then gets 404 and a second POST 403 although it succeeded
+        4. Only a POST the platform did not accept is sent again, after 2 minutes; an
+           accepted one never is
+        5. Parses response JSON to check IS checks for ALREADY_SUBMITTED and FAILs
 
         The whole flow can take from a few minutes up to ~1 hour, bounded by
         BRAIN_SUBMIT_MAX_SECONDS (default 5400s). Progress is written into the
@@ -4475,14 +4631,27 @@ class BrainApiClient:
             try:
                 response = await self._request('POST', submit_url)
             except Exception as e:
-                self.log(f"Submit POST failed for {alpha_id}: {e}", "ERROR")
-                raise
+                # The reply was lost, not necessarily the request. Never POST again
+                # on a guess: look at what the platform made of it.
+                self.log(f"Submit POST unanswered for {alpha_id}: {e}; checking its state", "ERROR")
+                _update('verifying')
+                details = await self.get_alpha_details(alpha_id, force_refresh=True)
+                if details.get('stage') == 'OS' or details.get('dateSubmitted'):
+                    self._invalidate_os_list_cache(f"alpha {alpha_id} submitted")
+                    return {'status': 'SUCCESS', 'attempts': attempt,
+                            'message': f'Alpha {alpha_id} is submitted (the submit reply itself was lost)'}
+                response = await self._request('GET', submit_url)
+                if 'retry-after' not in {k.lower() for k in response.headers}:
+                    raise RuntimeError(
+                        f"The submit request for {alpha_id} got no reply and the alpha is not submitted. "
+                        "It was not sent again; check the alpha before submitting it once more.") from e
 
             self.log(f"Alpha submit, alpha_id={alpha_id}, status_code={response.status_code}", "INFO")
             _update('posted', last_status_code=response.status_code)
 
             # Handle Retry-After header: switch to GET polling
             polls = 0
+            accepted = False
             while 'retry-after' in {k.lower() for k in response.headers}:
                 if time.monotonic() > deadline:
                     msg = f"Submission polling for {alpha_id} exceeded {self._submit_max_seconds:.0f}s"
@@ -4496,6 +4665,7 @@ class BrainApiClient:
                 # Match reference: 5x multiplier for short waits
                 actual_wait = 5 * wait_time if wait_time < 60 else wait_time
                 polls += 1
+                accepted = True
                 self.log(f"Submission processing (Retry-After={retry_after_raw}s), waiting {actual_wait:.0f}s then GET polling...", "INFO")
                 _update('polling', polls=polls, retry_after_seconds=actual_wait)
                 await asyncio.sleep(actual_wait)
@@ -4503,9 +4673,30 @@ class BrainApiClient:
                     response = await self._request('GET', submit_url)
                     self.log(f"GET poll response, alpha_id={alpha_id}, status_code={response.status_code}", "INFO")
                     _update('polling', last_status_code=response.status_code)
-                except Exception as e:
-                    self.log(f"Submit GET poll failed for {alpha_id}: {e}", "ERROR")
-                    raise
+                except (TimeoutError, ConnectionError) as e:
+                    # The check goes on at the platform; a lost poll is not a failure.
+                    # The previous response still carries Retry-After: poll again.
+                    self.log(f"Submit GET poll lost for {alpha_id}: {e}; polling again", "WARNING")
+                    _update('polling', last_poll_error=str(e))
+
+            verified: Optional[bool] = False
+            if response.status_code != 200 or not (response.text or '').strip():
+                _update('verifying', last_status_code=response.status_code)
+                verified = await self._is_submitted(
+                    alpha_id, self._submit_verify_waits if accepted else self._submit_verify_waits[:2])
+                if verified:
+                    self.log(f"Alpha {alpha_id} is submitted (HTTP {response.status_code} on /submit, read back)", "INFO")
+                    return {'status': 'SUCCESS', 'attempts': attempt, 'verified_by': 'alpha record',
+                            'message': (f'Alpha {alpha_id} is submitted: its record says so. (/submit answered '
+                                        f'HTTP {response.status_code}, which is normal once it is done.)')}
+                if response.status_code != 403 and (accepted or verified is None):
+                    msg = (f"The outcome of the submission of {alpha_id} is not known: /submit answered HTTP "
+                           f"{response.status_code} and the alpha "
+                           + ("could not be read back" if verified is None else "is not submitted so far")
+                           + ". It was NOT sent again. Call get_submission_status later (it looks again) "
+                             "before submitting it once more.")
+                    self.log(msg, "ERROR")
+                    return {'status': 'ERROR', 'message': msg, 'attempts': attempt}
 
             if response.status_code == 200:
                 # Parse response JSON to validate IS checks
@@ -4552,14 +4743,24 @@ class BrainApiClient:
 
             elif response.status_code == 403:
                 self.log(f"Submit forbidden (403) for alpha {alpha_id}", "ERROR")
-                return {'status': 'FAILED',
-                        'message': f'Submit forbidden (403) for alpha {alpha_id}',
-                        'attempts': attempt}
+                try:
+                    checks = ((response.json() or {}).get('is') or {}).get('checks') or []
+                except (ValueError, AttributeError):
+                    checks = []
+                out = {'status': 'FAILED', 'attempts': attempt,
+                       'message': (f'Submit forbidden (403) for alpha {alpha_id}; '
+                                   + ('its record could not be read back, so check it before submitting again'
+                                      if verified is None else 'its record confirms it is not submitted')),
+                       'failed_checks': [{k: c.get(k) for k in ('name', 'limit', 'value')}
+                                         for c in checks if c.get('result') == 'FAIL']}
+                if not out['failed_checks']:
+                    out['platform_reply'] = (response.text or '')[:300]
+                return out
 
             else:
                 self.log(f"Submit failed status={response.status_code} for {alpha_id}, waiting 2 minutes before retry...", "WARNING")
                 _update('retry_wait', last_status_code=response.status_code)
-                await asyncio.sleep(120)
+                await asyncio.sleep(self._submit_retry_seconds)
 
     # --- Asynchronous submission management ---
 
@@ -4632,6 +4833,14 @@ class BrainApiClient:
         """
         snap = self._submission_state_snapshot(alpha_id)
         if snap is not None:
+            # A recorded failure can be a misreading or may have been overtaken: look.
+            if snap.get('status') in ('FAILED', 'TIMEOUT', 'ERROR') and await self._is_submitted(alpha_id):
+                state = self._submission_states[alpha_id]
+                state['corrected_from'] = {'status': snap['status'], 'result': snap.get('result'), 'error': snap.get('error')}
+                state.update(status='SUCCESS', error=None, updated_at=time.time(), result={
+                    'status': 'SUCCESS', 'verified_by': 'alpha record',
+                    'message': f'Alpha {alpha_id} is submitted: its record says so.'})
+                snap = self._submission_state_snapshot(alpha_id)
             done = snap.get('status') in self._SUBMISSION_TERMINAL_STATUSES
             return {'source': 'tracker', 'done': done, **snap}
 
@@ -4687,6 +4896,10 @@ class BrainApiClient:
             self.log(f"Failed to get leaderboard: {str(e)}", "ERROR")
             raise
 
+    # How long a tool call waits for background work before answering "pending".
+    # Below the 300 s after which clients give up on a call.
+    _tool_wait_seconds = max(1.0, float(os.environ.get("BRAIN_TOOL_WAIT_SECONDS", "200")))
+
     async def get_genius_board(self, season: Optional[str] = None, force_refresh: bool = False,
                                with_leader: bool = False) -> List[Dict[str, Any]]:
         """Every user's six dimensions for a season: /consultant/boards/genius?date=<quarter start>&aggregate=user.
@@ -4700,25 +4913,44 @@ class BrainApiClient:
             now = datetime.now(ZoneInfo("America/New_York"))
             season = f"{now.year}-{(now.month - 1) // 3 * 3 + 1:02d}-01"
 
-        async def pages(path: str, ns: str, key: str) -> List[Dict[str, Any]]:
-            if not force_refresh:
-                env = await self.store.get_envelope(ns, key)
-                if env and env.get('payload') and time.time() - (env.get('fetched_at') or 0) <= 6 * 3600:
-                    return env['payload']
-            first = await self._request_json_with_retries('GET', f"{self.base_url}{path}&limit=100&offset=0", op_name=ns)
-            rows = list(first.get('results') or [])
-            total = int(first.get('count') or 0)
-            sem = asyncio.Semaphore(3)
+        async def fetch(path: str, ns: str, key: str) -> List[Dict[str, Any]]:
+            # Each page is stored as it arrives, so an interrupted fetch resumes.
+            parts, task_key = f"{ns}_parts", f"{ns}:{key}"
+            progress = {'done': 0, 'total': 0}
 
-            async def one(off: int):
-                async with sem:
-                    j = await self._request_json_with_retries('GET', f"{self.base_url}{path}&limit=100&offset={off}", op_name=ns)
-                    return j.get('results') or []
-            for chunk in await asyncio.gather(*(one(o) for o in range(100, total, 100))):
-                rows.extend(chunk)
+            async def page(off: int) -> Dict[str, Any]:
+                env = await self.store.get_envelope(parts, f"{key}:{off}")
+                if env and time.time() - (env.get('fetched_at') or 0) <= 3600:
+                    data = env['payload']
+                else:
+                    full = await self._request_json_with_retries(
+                        'GET', f"{self.base_url}{path}&limit=100&offset={off}", op_name=ns)
+                    data = {'count': full.get('count'), 'results': full.get('results') or []}
+                    await self.store.put(parts, f"{key}:{off}", data)
+                progress['done'] += 1
+                self._bg_progress[task_key] = f"{progress['done']}/{progress['total'] or '?'} pages"
+                return data
+
+            first = await page(0)
+            offsets = [0, *range(100, int(first.get('count') or 0), 100)]
+            progress['total'] = len(offsets)
+            chunks = [first, *await asyncio.gather(*(page(o) for o in offsets[1:]))]
+            rows = list({(r.get('user') or i, n if not r.get('user') else 0): r
+                         for i, c in enumerate(chunks) for n, r in enumerate(c['results'])}.values())
             if rows:
                 await self.store.put(ns, key, rows)
+                for o in offsets:
+                    await self.store.delete(parts, f"{key}:{o}")
             return rows
+
+        async def pages(path: str, ns: str, key: str) -> List[Dict[str, Any]]:
+            # A refresh asked for again after "pending" must find the one it started.
+            max_age = 600 if force_refresh else 6 * 3600
+            env = await self.store.get_envelope(ns, key)
+            if env and env.get('payload') and time.time() - (env.get('fetched_at') or 0) <= max_age:
+                return env['payload']
+            return await self._join_background(
+                f"{ns}:{key}", lambda: fetch(path, ns, key), self._tool_wait_seconds)
 
         board = await pages(f"/consultant/boards/genius?date={season}&aggregate=user", 'genius_board', season)
         if with_leader:
@@ -4731,7 +4963,12 @@ class BrainApiClient:
                                  user_id: Optional[str] = None, base_alpha_count: int = 40, top_n: int = 0,
                                  force_refresh: bool = False) -> Dict[str, Any]:
         import genius_rank
-        board = await self.get_genius_board(season, force_refresh=force_refresh)
+        try:
+            board = await self.get_genius_board(season, force_refresh=force_refresh)
+        except StillRunning as e:
+            return {'status': 'pending', 'progress': str(e), 'retry_after': 60,
+                    'message': ('The board is still being fetched in the background; call again '
+                                'with the same arguments. Pages already fetched are kept.')}
         uid = user_id or await self.get_self_user_id()
         out = genius_rank.analyse(board, uid, overrides=overrides, base_alpha_count=base_alpha_count, top_n=top_n)
         out['season'] = season or 'current quarter'
@@ -5865,8 +6102,7 @@ class BrainApiClient:
         use it right after a submission, which is exactly what makes a cached
         number wrong.
         """
-        return await self._get_platform_correlation(
-            alpha_id, 'prod', 'production', force_refresh=force_refresh)
+        return await self._correlation_via_job(alpha_id, 'prod', force_refresh)
 
     async def get_power_pool_correlation(self, alpha_id: str,
                                         force_refresh: bool = False) -> Dict[str, Any]:
@@ -5889,8 +6125,45 @@ class BrainApiClient:
         separate from the prod cache for the same alpha; ``force_refresh=True``
         bypasses it.
         """
-        return await self._get_platform_correlation(
-            alpha_id, 'power-pool', 'power pool', force_refresh=force_refresh)
+        return await self._correlation_via_job(alpha_id, 'power-pool', force_refresh)
+
+    @property
+    def corr_jobs(self) -> CorrelationJobs:
+        jobs = self.__dict__.get('_corr_jobs')
+        if jobs is None:
+            def env(name: str, default: float) -> float:
+                try:
+                    return max(1.0, float(os.environ.get(name, default)))
+                except ValueError:
+                    return default
+            jobs = self._corr_jobs = CorrelationJobs(
+                # Looked up per call, so the slot and poll methods stay replaceable.
+                acquire=lambda op: self._try_acquire_brain_correlation_lock(op),
+                release=lambda info, op: self._release_brain_correlation_lock(info, op),
+                poll=lambda aid, ep: self._poll_platform_correlation(
+                    aid, ep, 'production' if ep == 'prod' else 'power pool'),
+                log=lambda *a: self.log(*a),
+                budget=env("BRAIN_CORRELATION_BUDGET_SECONDS", 10800),
+                yield_after=env("BRAIN_CORRELATION_YIELD_SECONDS", 900),
+                # The slot must be handed back before its TTL runs out.
+                max_hold=self._brain_correlation_lock_ttl() - 300)
+        return jobs
+
+    async def _correlation_via_job(self, alpha_id: str, endpoint: str,
+                                   force_refresh: bool) -> Dict[str, Any]:
+        """Cached answer, or the (possibly still running) background check."""
+        cached = None if force_refresh else self._get_cached_correlation(endpoint, alpha_id)
+        if cached is not None:
+            job = self.corr_jobs.jobs.get((endpoint, alpha_id))
+            if job is not None and job.done.is_set():
+                job.collected = True
+            return cached
+        await self.ensure_authenticated()
+        data = await self.corr_jobs.get(endpoint, alpha_id, self._tool_wait_seconds, force_refresh)
+        if data.get('max') is not None and data.get('computed_seconds_ago', 0) < 5:
+            self._set_cached_correlation(
+                endpoint, alpha_id, {k: v for k, v in data.items() if k != 'computed_seconds_ago'})
+        return data
 
     async def _get_platform_correlation(self, alpha_id: str, endpoint: str, label: str,
                                         force_refresh: bool = False) -> Dict[str, Any]:
@@ -6096,6 +6369,10 @@ class BrainApiClient:
         attempt = 0
         consecutive_empty = 0    # track consecutive empty-body responses
         consecutive_network_failures = 0
+        # Patience for one unanswered poll. It grows, so a platform that really sits
+        # on the reply is waited for, while a dead connection is dropped early.
+        patience = [60, 180, 600]
+        unanswered = 0
 
         while True:
             elapsed = time.time() - start_time
@@ -6117,8 +6394,17 @@ class BrainApiClient:
                 if attempt % 5 == 1:
                     self.log(f"[corr等待] 正在等待 Alpha {alpha_id} 的 {label} 相关性数据 (第 {attempt} 次查询, 已等待 {int(elapsed)}s)", "INFO")
 
-                response = await self._request('GET', f"{self.base_url}/alphas/{alpha_id}/correlations/{endpoint}")
+                response = await self._request(
+                    'GET', f"{self.base_url}/alphas/{alpha_id}/correlations/{endpoint}",
+                    timeout=max(1, min(patience[min(unanswered, len(patience) - 1)], max_wait_seconds - elapsed)),
+                )
+                if 400 <= response.status_code < 500 and response.status_code not in (401, 408, 429):
+                    # Final answer (no such alpha, not allowed): polling on would only
+                    # hold the account's single slot for an hour.
+                    raise RuntimeError(f"The platform refused the {label} correlation of {alpha_id}: "
+                                       f"HTTP {response.status_code} {(response.text or '')[:200]}")
                 response.raise_for_status()
+                unanswered = 0
                 
                 text = (response.text or "").strip()
                 if not text:
@@ -6159,6 +6445,8 @@ class BrainApiClient:
 
             except (requests.RequestException, ConnectionError, TimeoutError) as e:
                 consecutive_network_failures += 1
+                if isinstance(e, TimeoutError):
+                    unanswered += 1
                 retry_delay = min(5 * consecutive_network_failures, poll_interval)
                 self.log(
                     f"Failed to get {label} correlation for {alpha_id} "
@@ -6193,56 +6481,45 @@ class BrainApiClient:
         except Exception:
             return None
 
-    def _os_pnl_pool_path(
-        self,
-        instrument_type: str,
-        region: str,
-        universe: str,
-        delay: Union[int, str],
-    ) -> Path:
-        """Return the on-disk cache path for a configuration-specific OS PnL pool."""
+    def _os_pnl_pool_path(self, instrument_type: str, region: str) -> Path:
+        """On-disk PnL cache of every submitted alpha of one region.
+
+        The name must not match ``os_pnl_pool_*``: those are the older per-universe
+        caches, still read as a seed and by _configs_in_use.
+        """
         cache_dir = Path(__file__).parent / 'downloads'
         cache_dir.mkdir(parents=True, exist_ok=True)
-        safe_parts = [
-            str(instrument_type).strip().lower() or 'unknown',
-            str(region).strip().lower() or 'unknown',
-            str(universe).strip().lower() or 'unknown',
-            f"delay{delay}",
-        ]
-        return cache_dir / f"os_pnl_pool_{'_'.join(safe_parts)}.pkl"
+        return cache_dir / f"os_pnl_region_{str(instrument_type).strip().lower()}_{str(region).strip().lower()}.pkl"
 
-    def _os_ppac_ids_path(
-        self,
-        instrument_type: str,
-        region: str,
-        universe: str,
-        delay: Union[int, str],
-    ) -> Path:
-        """Sidecar file holding the Power-Pool-Alpha id set for a configuration.
+    @staticmethod
+    def _seed_region_pool(pool_path: Path, instrument_type: str, region: str) -> pd.DataFrame:
+        """PnL already held in the older per-universe caches (submitted PnL is static)."""
+        frames, seen = [], set()
+        for old in sorted(pool_path.parent.glob(
+                f"os_pnl_pool_{str(instrument_type).lower()}_{str(region).lower()}_*_delay*.pkl")):
+            try:
+                df = pd.read_pickle(old)
+            except Exception:
+                continue
+            if isinstance(df, pd.DataFrame) and not df.empty:
+                cols = [c for c in df.columns if c not in seen]
+                seen.update(cols)
+                frames.append(df[cols])
+        return pd.concat(frames, axis=1).sort_index() if frames else pd.DataFrame()
 
-        Self-correlation itself uses the whole OS pool; this sidecar exists so
-        ``correlation_type='powerpool'`` can select the Power-Pool-Alpha subset
-        without re-listing the account's alphas.
-        """
-        return self._os_pnl_pool_path(
-            instrument_type, region, universe, delay
-        ).with_suffix('.ppac.json')
+    @staticmethod
+    def _sc_configs_file() -> Path:
+        return Path(__file__).parent / 'downloads' / 'sc_configs_used.json'
 
-    def _load_ppac_ids(
-        self,
-        instrument_type: str,
-        region: str,
-        universe: str,
-        delay: Union[int, str],
-    ) -> set:
-        """Load the cached Power-Pool-Alpha id set (empty set if unavailable)."""
+    def _remember_sc_config(self, instrument_type: str, region: str, universe: str, delay: Any) -> None:
+        """Record a configuration self-correlation ran for (read by _configs_in_use)."""
         try:
-            p = self._os_ppac_ids_path(instrument_type, region, universe, delay)
-            if p.exists():
-                return set(json.loads(p.read_text()))
+            path, row = self._sc_configs_file(), [instrument_type, region, universe, int(delay)]
+            rows = json.loads(path.read_text()) if path.exists() else []
+            if row not in rows:
+                path.write_text(json.dumps(sorted(rows + [row])))
         except Exception as e:
-            self.log(f"[SC cache] Failed to load ppac ids sidecar: {e}", "WARNING")
-        return set()
+            self.log(f"[SC cache] Could not record configuration: {e}", "WARNING")
 
     async def _get_os_pnl_pool_lock(self, pool_path: Path) -> asyncio.Lock:
         """Return the in-process lock for one configuration-specific OS PnL cache."""
@@ -6261,20 +6538,16 @@ class BrainApiClient:
         return pool
 
     @staticmethod
-    def _os_list_cache_key(instrument_type: str, region: str, universe: str,
-                           delay: Union[int, str]) -> str:
-        return f"os_alpha_ids:{instrument_type}:{region}:{universe}:{delay}"
+    def _os_list_cache_key(instrument_type: str, region: str) -> str:
+        return f"os_alpha_ids:region:{instrument_type}:{region}"
 
     @staticmethod
-    def _os_list_params(instrument_type: str, region: str, universe: str,
-                        delay: Union[int, str]) -> Dict[str, Any]:
+    def _os_list_params(instrument_type: str, region: str) -> Dict[str, Any]:
         return {
             'stage': 'OS',
             'order': '-dateSubmitted',
             'settings.instrumentType': instrument_type,
             'settings.region': region,
-            'settings.universe': universe,
-            'settings.delay': delay,
         }
 
     async def get_submitted_ids_since(self, since: Optional[str] = None) -> Dict[str, Any]:
@@ -6312,7 +6585,7 @@ class BrainApiClient:
         return {'ids': ids, 'rows': rows, 'since': since, 'pages': offset // page_size + 1}
 
     async def _os_list_probe(
-        self, instrument_type: str, region: str, universe: str, delay: Union[int, str]
+        self, instrument_type: str, region: str
     ) -> Optional[Dict[str, Any]]:
         """One-row probe that says whether the OS list changed, without paging it.
 
@@ -6323,7 +6596,7 @@ class BrainApiClient:
         -dateSubmitted and compare (count, newest id) with what we already have:
         a submission changes both, and a deletion changes the count.
         """
-        params = self._os_list_params(instrument_type, region, universe, delay)
+        params = self._os_list_params(instrument_type, region)
         params['limit'] = 1
         try:
             data = await self._request_json_with_retries(
@@ -6342,6 +6615,7 @@ class BrainApiClient:
     def _invalidate_os_list_cache(self, reason: str) -> int:
         """Drop the cached OS alpha lists. Called after a successful submission,
         which is the only event that changes them."""
+        self.corr_jobs.invalidate()
         if not self.redis_client:
             return 0
         dropped = 0
@@ -6356,138 +6630,87 @@ class BrainApiClient:
             self.log(f"[SC cache] Invalidated {dropped} OS list cache entr(ies): {reason}", "INFO")
         return dropped
 
-    async def _list_matching_os_alpha_ids(
-        self,
-        instrument_type: str,
-        region: str,
-        universe: str,
-        delay: Union[int, str],
-    ) -> List[str]:
-        """Fetch OS alpha IDs that match the target alpha's market configuration.
+    @staticmethod
+    def _power_pool_kind(alpha: Dict[str, Any]) -> Optional[str]:
+        """'pure' (Power Pool only), 'both' (Power Pool and Regular) or None.
 
-        BRAIN self-correlation semantics compare against the user's self alpha
-        pool for the same instrument/region/universe/delay, and can include
-        both REGULAR and SUPER alphas. Filtering locally on the same
-        configuration keeps the local calculation aligned with those semantics.
+        classifications look like {"id": "POWER_POOL:POWER_POOL_ELIGIBLE", "name": "Power
+        Pool Alpha"}; match on id or name. SuperAlphas are never Power Pool Alphas.
         """
-        all_ids: List[str] = []
-        ppac_ids: List[str] = []
+        if alpha.get('type') == 'SUPER':
+            return None
+        labels = [f"{c.get('id') or ''} {c.get('name') or ''}".upper().replace(' ', '_')
+                  for c in (alpha.get('classifications') or []) if isinstance(c, dict)]
+        if not any('POWER_POOL' in x for x in labels):
+            return None
+        return 'both' if any('REGULAR' in x for x in labels) else 'pure'
 
-        cache_key = self._os_list_cache_key(instrument_type, region, universe, delay)
+    async def _list_region_os_alphas(self, instrument_type: str, region: str) -> Dict[str, Any]:
+        """Every submitted alpha of the region: {'members': {id: {universe, delay, pp}}, 'count'}.
+
+        The platform compares an alpha with ALL submitted alphas of its region, whatever
+        their universe. Verified on 2026-12-26 against the selfCorrelation it stores on
+        submitted alphas: of 30 EUR alphas where the two readings differ, the region
+        reproduces 30 and the universe 2.
+        """
+        cache_key = self._os_list_cache_key(instrument_type, region)
         cached = self._get_cached_data(cache_key)
-        if cached and isinstance(cached.get('ids'), list):
-            age = time.time() - float(cached.get('verified_at') or 0)
-            # The ppac sidecar was written by the run that populated this entry
-            # and is read separately, so it stays consistent either way.
+        now = time.time()
+        # Classifications can change without a submission, so a listing is re-read
+        # after the retention time even if the probe says nothing was submitted.
+        if cached and isinstance(cached.get('members'), dict) \
+                and now - float(cached.get('listed_at') or 0) <= self._os_list_retain_seconds:
+            age = now - float(cached.get('verified_at') or 0)
             if self._os_list_ttl_seconds and age <= self._os_list_ttl_seconds:
-                return cached['ids']
-            probe = await self._os_list_probe(instrument_type, region, universe, delay)
+                return cached
+            probe = await self._os_list_probe(instrument_type, region)
             if probe and probe.get('count') == cached.get('count') \
                     and probe.get('newest_id') == cached.get('newest_id'):
-                cached['verified_at'] = time.time()
+                cached['verified_at'] = now
                 self._set_cached_data(cache_key, cached, ttl=self._os_list_retain_seconds)
-                self.log(
-                    f"[SC cache] OS list unchanged for {region}/{universe}/delay{delay} "
-                    f"({cached.get('count')} alphas) — verified with 1 row, skipped paging",
-                    "INFO",
-                )
-                return cached['ids']
+                return cached
 
-        offset = 0
         page_size = 100
-        server_count: Optional[int] = None
-        newest_id: Optional[str] = None
-        while True:
-            # Live probes confirm settings.* filters are honoured server-side
-            # (settings.delay=7 returns count=0, not the unfiltered set), so the
-            # market configuration is filtered by the API instead of downloading
-            # every OS alpha and discarding ~2/3 of them client-side.
-            params = dict(self._os_list_params(instrument_type, region, universe, delay))
-            params['limit'] = page_size
-            params['offset'] = offset
-            try:
-                data = await self._request_json_with_retries(
-                    'GET',
-                    f"{self.base_url}/users/self/alphas",
-                    params=params,
-                    op_name=f"list_matching_os_alphas(offset={offset})",
-                )
-            except Exception as e:
-                self.log(f"Failed to page OS alpha list at offset={offset}: {e}", "WARNING")
-                break
-            results = data.get('results') or []
-            if server_count is None:
-                server_count = data.get('count')
-            if newest_id is None and results:
-                # Ordered by -dateSubmitted, so the first row of the first page is
-                # exactly what the 1-row freshness probe will return next time.
-                newest_id = (results[0] or {}).get('id')
-            if not results:
-                break
-            for alpha in results:
-                if not alpha.get('id'):
-                    continue
-                settings = alpha.get('settings', {})
-                if settings.get('instrumentType') != instrument_type:
-                    continue
-                if settings.get('region') != region:
-                    continue
-                if settings.get('universe') != universe:
-                    continue
-                if str(settings.get('delay')) != str(delay):
-                    continue
-                all_ids.append(alpha['id'])
-                # A Power Pool Alpha is identified by its classifications, e.g.
-                # {"id": "POWER_POOL_ALPHA", "name": "Power Pool Alpha"}. Recorded
-                # so correlation_type='powerpool' can select just these; the
-                # self-correlation pool keeps them. Match on id OR name (as the
-                # atom detector does) to be robust to the key the API returns.
-                classifications = alpha.get('classifications') or []
-                for c in classifications:
-                    if not isinstance(c, dict):
-                        continue
-                    cid = c.get('id') or c.get('name') or ''
-                    cname = c.get('name') or ''
-                    if (isinstance(cid, str) and 'POWER_POOL' in cid.upper()) or \
-                       (isinstance(cname, str) and cname.strip() == 'Power Pool Alpha'):
-                        ppac_ids.append(alpha['id'])
-                        break
-            if len(results) < page_size:
-                break
-            offset += page_size
 
-        # Persist the Power-Pool-Alpha id set so get_self_correlation can
-        # exclude/select them without re-listing (survives the sync debounce
-        # cache and process restarts).
-        try:
-            sidecar = self._os_ppac_ids_path(instrument_type, region, universe, delay)
-            sidecar.write_text(json.dumps(sorted(set(ppac_ids))))
-        except Exception as e:
-            self.log(f"[SC cache] Failed to persist ppac ids sidecar: {e}", "WARNING")
-
-        if all_ids:
-            self._set_cached_data(
-                cache_key,
-                {
-                    'ids': all_ids,
-                    'ppac': sorted(set(ppac_ids)),
-                    # server_count is what the probe compares against; fall back to
-                    # the number we actually collected when the API omits it.
-                    'count': server_count if server_count is not None else len(all_ids),
-                    'newest_id': newest_id,
-                    'verified_at': time.time(),
-                },
-                ttl=self._os_list_retain_seconds,
+        async def page(offset: int) -> Dict[str, Any]:
+            # A failed page raises: a shortened list would understate every correlation.
+            return await self._request_json_with_retries(
+                'GET', f"{self.base_url}/users/self/alphas",
+                params={**self._os_list_params(instrument_type, region), 'limit': page_size, 'offset': offset},
+                op_name=f"list_region_os_alphas({region}, offset={offset})",
             )
 
-        return all_ids
+        first = await page(0)
+        rows = list(first.get('results') or [])
+        newest_id = (rows[0] or {}).get('id') if rows else None
+        count = first.get('count')
+        if count is None:
+            while len(rows) and len(rows) % page_size == 0:
+                more = (await page(len(rows))).get('results') or []
+                if not more:
+                    break
+                rows += more
+        else:
+            for more in await asyncio.gather(*[page(o) for o in range(page_size, count, page_size)]):
+                rows += more.get('results') or []
+
+        members: Dict[str, Dict[str, Any]] = {}
+        for alpha in rows:
+            settings = alpha.get('settings') or {}
+            if alpha.get('id') and settings.get('instrumentType') == instrument_type \
+                    and settings.get('region') == region:
+                members[alpha['id']] = {'universe': settings.get('universe'), 'delay': settings.get('delay'),
+                                        'pp': self._power_pool_kind(alpha)}
+        listing = {'members': members, 'count': len(members) if count is None else count,
+                   'newest_id': newest_id, 'verified_at': now, 'listed_at': now}
+        if members and len(members) >= listing['count']:
+            self._set_cached_data(cache_key, listing, ttl=self._os_list_retain_seconds)
+        return listing
 
     async def sync_os_pnl_pool(
         self,
         instrument_type: str,
         region: str,
-        universe: str,
-        delay: Union[int, str],
         exclude_id: Optional[str] = None,
     ) -> pd.DataFrame:
         """Incrementally sync the matching OS alpha PnL pool cache on disk.
@@ -6500,13 +6723,16 @@ class BrainApiClient:
           (OS alpha PnL is effectively static, so old columns are reused).
         - Persist the merged pool back to disk and return it.
         """
-        pool_path = self._os_pnl_pool_path(instrument_type, region, universe, delay)
+        pool_path = self._os_pnl_pool_path(instrument_type, region)
         pool_lock = await self._get_os_pnl_pool_lock(pool_path)
         async with pool_lock:
             pool_key = str(pool_path)
             debounce = self._os_pnl_pool_sync_debounce_seconds
             cached_sync = self._os_pnl_pool_last_sync.get(pool_key)
-            if cached_sync and debounce > 0:
+            gaps = (self._os_pnl_pool_missing.get(pool_key) or {}).get('failed')
+            listing = self._os_pool_members.get(pool_key) or {}
+            gaps = gaps or len(listing.get('members') or {}) < int(listing.get('count') or 0)
+            if cached_sync and debounce > 0 and not gaps:
                 synced_at, synced_pool = cached_sync
                 if time.time() - synced_at <= debounce:
                     return self._exclude_os_pnl_target(synced_pool, exclude_id)
@@ -6515,8 +6741,6 @@ class BrainApiClient:
                 pool_path=pool_path,
                 instrument_type=instrument_type,
                 region=region,
-                universe=universe,
-                delay=delay,
             )
             self._os_pnl_pool_last_sync[pool_key] = (time.time(), synced_pool)
             return self._exclude_os_pnl_target(synced_pool, exclude_id)
@@ -6526,12 +6750,10 @@ class BrainApiClient:
         pool_path: Path,
         instrument_type: str,
         region: str,
-        universe: str,
-        delay: Union[int, str],
     ) -> pd.DataFrame:
-        server_ids = await self._list_matching_os_alpha_ids(
-            instrument_type, region, universe, delay
-        )
+        listing = await self._list_region_os_alphas(instrument_type, region)
+        self._os_pool_members[str(pool_path)] = listing
+        server_ids = list(listing['members'])
 
         # Load existing cache and drop removed alphas (closed-loop cleanup)
         local_pool = pd.DataFrame()
@@ -6549,8 +6771,15 @@ class BrainApiClient:
             except Exception as e:
                 self.log(f"[SC cache] Failed to read pool pickle, rebuilding: {e}", "WARNING")
                 local_pool = pd.DataFrame()
+        else:
+            local_pool = await asyncio.to_thread(self._seed_region_pool, pool_path, instrument_type, region)
+            local_pool = local_pool[[c for c in local_pool.columns if c in listing['members']]]
+            if not local_pool.empty:
+                await asyncio.to_thread(local_pool.to_pickle, pool_path)
 
         need_download = [aid for aid in server_ids if aid not in local_pool.columns]
+        missing = self._os_pnl_pool_missing[str(pool_path)] = {'failed': [], 'empty': []}
+        task_key = f"os_pool:{pool_path}"
 
         if not need_download:
             self.log(f"[SC cache] Pool up-to-date: {local_pool.shape[1]} OS alphas", "INFO")
@@ -6560,17 +6789,28 @@ class BrainApiClient:
 
         fetch_sem = asyncio.Semaphore(5)
 
+        new_series = []
+
         async def fetch_one(oid: str):
             async with fetch_sem:
                 try:
-                    data = await self.get_alpha_pnl(oid)
-                    return self._pnl_response_to_series(oid, data)
+                    series = self._pnl_response_to_series(oid, await self.get_alpha_pnl(oid))
                 except Exception as e:
-                    self.log(f"[SC cache] Skip {oid}: PnL fetch failed ({e})", "WARNING")
-                    return None
+                    self.log(f"[SC cache] {oid}: PnL fetch failed ({e})", "WARNING")
+                    return oid
+            if series is None:
+                missing['empty'].append(oid)
+            else:
+                new_series.append(series)
+            self._bg_progress[task_key] = f"{len(new_series)}/{len(need_download)} PnL series"
+            return None
 
-        fetched = await asyncio.gather(*[fetch_one(oid) for oid in need_download])
-        new_series = [s for s in fetched if s is not None]
+        failed = need_download
+        for _ in range(2):
+            failed = [o for o in await asyncio.gather(*[fetch_one(oid) for oid in failed]) if o]
+            if not failed:
+                break
+        missing['failed'] = failed
 
         if new_series:
             new_df = pd.concat(new_series, axis=1)
@@ -6598,11 +6838,14 @@ class BrainApiClient:
         - Correlation is computed on the last 4 years of daily returns, matching
           the reference ``calculate_sc_locally`` semantics.
 
+        The pool is every submitted alpha of the target's REGION, whatever its universe:
+        that is what the platform compares with (see _list_region_os_alphas).
+
         correlation_type selects the pool:
-          * 'self' (default) / 'all' -> the WHOLE OS pool, Power Pool Alphas
-            included. They are submitted alphas of yours like any other, and
-            excluding them made the pool empty (fake max=0.0) in configurations
-            where every OS alpha happens to be a PPAC.
+          * 'self' (default) -> the platform's definition: alphas that are only Power
+            Pool Alphas (not Regular) are left out. ``max_incl_power_pool`` reports the
+            maximum with them, so an exclusion can never hide a duplicate.
+          * 'all' -> every submitted alpha of the region.
           * 'powerpool' -> ONLY Power Pool Alphas, a local approximation of the
             platform's "Power Pool Correlation" (use check_correlation(
             'powerpool') for the authoritative number).
@@ -6633,15 +6876,53 @@ class BrainApiClient:
                 )
                 return {}
 
-            # Sync only the OS pool matching the target alpha's market configuration.
-            os_pool = await self.sync_os_pnl_pool(
-                instrument_type=instrument_type,
-                region=region,
-                universe=universe,
-                delay=delay,
-                exclude_id=alpha_id,
-            )
+            await asyncio.to_thread(self._remember_sc_config, instrument_type, region, universe, delay)
+            # A first build downloads every submitted alpha of the region and
+            # can outlast the tool call, so it runs on its own.
+            pool_key = str(self._os_pnl_pool_path(instrument_type, region))
+            try:
+                os_pool = await self._join_background(
+                    f"os_pool:{pool_key}",
+                    lambda: self.sync_os_pnl_pool(
+                        instrument_type=instrument_type, region=region),
+                    self._tool_wait_seconds)
+            except StillRunning as e:
+                return {'status': 'pending', 'max': None, 'records': [], 'retry_after': 60,
+                        'message': (f"The PnL pool of your submitted {region} alphas is being "
+                                    f"downloaded in the background ({e}). Call again to get the result.")}
+            os_pool = self._exclude_os_pnl_target(os_pool, alpha_id)
+            missing = self._os_pnl_pool_missing.get(pool_key) or {}
+            failed = [a for a in missing.get('failed', []) if a != alpha_id]
+            listing = self._os_pool_members.get(pool_key) or {}
+            members = {k: v for k, v in (listing.get('members') or {}).items() if k != alpha_id}
+            unlisted = max(0, int(listing.get('count') or 0) - len(listing.get('members') or {}))
+            gaps = {k: v for k, v in (('missing_ids', failed),
+                                      ('no_pnl_ids', [a for a in missing.get('empty', []) if a != alpha_id]),
+                                      ('unlisted_count', unlisted)) if v}
+            ctype = (correlation_type or 'self').lower()
+            only_pp = {k for k, v in members.items() if v['pp'] == 'pure'}
+            any_pp = {k for k, v in members.items() if v['pp']}
+            if ctype in ('powerpool', 'ppac', 'ppa'):
+                wanted, what = any_pp, 'Power Pool Alphas only'
+            elif ctype == 'all':
+                wanted, what = set(members), 'Power Pool Alphas included'
+            else:
+                wanted, what = set(members) - only_pp, 'pure Power Pool Alphas left out, as the platform does'
+            universes: Dict[str, int] = {}
+            for k in wanted:
+                universes[members[k]['universe']] = universes.get(members[k]['universe'], 0) + 1
+            gaps.update({
+                'scope': f"all your submitted {region} alphas, every universe; {what}",
+                'region_members': len(members), 'members_in_scope': len(wanted),
+                'members_by_universe': dict(sorted(universes.items(), key=lambda kv: -kv[1])),
+                'power_pool_only_excluded': 0 if wanted & only_pp or not only_pp else len(only_pp),
+            })
+            # A gap only matters for the pool that was asked for.
+            if failed and not set(failed) & wanted:
+                gaps.pop('missing_ids', None)
 
+            if (failed or unlisted) and (os_pool is None or os_pool.empty):
+                return {'max': None, 'records': [], 'local_calculation': True, 'pool_size': 0, **gaps}
             if os_pool is None or os_pool.empty:
                 self.log(f"No OS alphas available; self-correlation for {alpha_id} is 0", "INFO")
                 return {'max': 0.0, 'records': [], 'local_calculation': True, 'pool_size': 0}
@@ -6664,20 +6945,13 @@ class BrainApiClient:
             target_rets = rets[target_col]
             pool_rets = rets.drop(columns=[target_col], errors='ignore')
 
-            # Self-correlation uses the WHOLE OS pool: Power Pool Alphas are your
-            # own submitted alphas too, and excluding them silently shrank the
-            # pool -- in configurations where every OS alpha is a PPAC it went to
-            # zero columns and reported a fake max of 0.0. Only the explicit
-            # 'powerpool' request narrows the pool (to PPACs only).
-            ppac_ids = self._load_ppac_ids(instrument_type, region, universe, delay)
-            ctype = (correlation_type or 'self').lower()
             full_pool_size = int(pool_rets.shape[1])
-            if ctype in ('powerpool', 'ppac', 'ppa'):
-                keep_cols = [c for c in pool_rets.columns if c in ppac_ids]
-                pool_rets = pool_rets[keep_cols]
-            # ctype 'self'/'selfcorr'/'all' -> whole OS pool, no partition
+            every_corr = pool_rets.corrwith(target_rets).dropna()
+            pool_rets = pool_rets[[c for c in pool_rets.columns if c in wanted]]
             partitioned_pool_size = int(pool_rets.shape[1])
 
+            if not every_corr.empty:
+                gaps['max_incl_power_pool'] = float(every_corr.max())
             if pool_rets.empty:
                 return {
                     'max': 0.0,
@@ -6686,23 +6960,22 @@ class BrainApiClient:
                     'pool_size': partitioned_pool_size,
                     'correlation_type': ctype,
                     'full_os_pool_size': full_pool_size,
-                    'ppac_ids_cached': len(ppac_ids),
+                    'ppac_ids_cached': len(any_pp),
+                    **gaps,
                 }
 
-            # Compute only target-vs-pool correlations instead of the full N x N
-            # matrix; this is the hot path when the OS pool is large.
-            sc_series = pool_rets.corrwith(target_rets).dropna()
+            sc_series = every_corr[[c for c in every_corr.index if c in wanted]]
             max_corr = float(sc_series.max()) if not sc_series.empty else 0.0
 
             records = [
-                {'id': oid, 'correlation': float(val)}
+                {'id': oid, 'correlation': float(val), 'universe': members[oid]['universe']}
                 for oid, val in sc_series.nlargest(10).items()
             ]
 
             self.log(
                 f"[SC本地] Alpha {alpha_id}: max_{ctype}_corr={max_corr:.4f} "
                 f"(pool={partitioned_pool_size}/{full_pool_size} OS alphas after "
-                f"'{ctype}' partition; {len(ppac_ids)} power-pool ids cached)",
+                f"'{ctype}' partition; {len(any_pp)} power-pool ids)",
                 "INFO",
             )
             return {
@@ -6712,12 +6985,40 @@ class BrainApiClient:
                 'pool_size': partitioned_pool_size,
                 'correlation_type': ctype,
                 'full_os_pool_size': full_pool_size,
-                'ppac_ids_cached': len(ppac_ids),
+                'ppac_ids_cached': len(any_pp),
+                **gaps,
             }
 
         except Exception as e:
             self.log(f"Failed to calculate self-correlation locally: {str(e)}", "ERROR")
             raise
+
+    @staticmethod
+    def _self_correlation_verdict(data: Any, threshold: float) -> Dict[str, Any]:
+        """max / pass / status of a self-correlation, honest about gaps.
+
+        With pool members missing the maximum is only a lower bound: it can prove a
+        failure but never a pass.
+        """
+        data = data if isinstance(data, dict) else {}
+        if data.get('status') == 'pending':
+            return {'max_correlation': None, 'passes_check': None, 'status': 'pending',
+                    'message': data.get('message'), 'retry_after': data.get('retry_after')}
+        try:
+            value = float(data.get('max'))
+        except (TypeError, ValueError):
+            value = None
+        lost = data.get('missing_ids') or []
+        unlisted = data.get('unlisted_count') or 0
+        if unlisted and (value is None or value < threshold):
+            return {'max_correlation': None, 'passes_check': None, 'status': 'incomplete', 'retry_after': 30,
+                    'message': f"The platform's list of your submitted alphas came back {unlisted} short. Call again."}
+        if lost and (value is None or value < threshold):
+            known = 'nothing' if value is None else f'at least {value:.4f}'
+            return {'max_correlation': None, 'passes_check': None, 'status': 'incomplete', 'retry_after': 30,
+                    'message': (f"PnL of {len(lost)} submitted alpha(s) could not be downloaded "
+                                f"({', '.join(lost[:5])}), so the result is not known: {known}. Call again.")}
+        return {'max_correlation': value, 'passes_check': None if value is None else value < threshold}
 
     async def get_mutual_correlation(
         self,
@@ -6931,9 +7232,9 @@ class BrainApiClient:
         Args:
             alpha_id: Target alpha ID.
             threshold: Max-correlation threshold used for the pass/fail check.
-            correlation_type: 'self' (default) or 'all' -> the whole OS pool,
-                Power Pool Alphas included; 'powerpool' -> only Power Pool
-                Alphas.
+            correlation_type: 'self' (default) -> the platform's pool: the whole
+                region without pure Power Pool Alphas; 'all' -> the whole region;
+                'powerpool' -> only Power Pool Alphas.
         """
         await self.ensure_authenticated()
 
@@ -6950,19 +7251,11 @@ class BrainApiClient:
                 'correlation_data': correlation_data,
             }
 
-        try:
-            max_correlation = float(correlation_data.get('max'))
-        except (TypeError, ValueError):
-            max_correlation = None
-
-        passes_check = max_correlation < threshold if max_correlation is not None else None
-
         return {
             'alpha_id': alpha_id,
             'threshold': threshold,
             'correlation_type': correlation_type,
-            'max_correlation': max_correlation,
-            'passes_check': passes_check,
+            **self._self_correlation_verdict(correlation_data, threshold),
             'local_calculation': True,
             'correlation_data': correlation_data,
         }
@@ -7092,21 +7385,17 @@ class BrainApiClient:
                     continue
                 
                 # Analyze correlation data (self-correlation path)
-                if correlation_data and correlation_data.get('max') is not None:
-                    max_correlation = correlation_data['max']
-                    passes_check = max_correlation < threshold
-                else:
-                    max_correlation = None
-                    passes_check = None
+                verdict = self._self_correlation_verdict(correlation_data, threshold)
+                results['checks'][check_type] = {**verdict, 'correlation_data': correlation_data}
+                if verdict.get('status'):
+                    results['status'] = verdict['status']
+                    results['message'] = verdict.get('message')
+                    results['retry_after'] = verdict.get('retry_after')
                 
-                results['checks'][check_type] = {
-                    'max_correlation': max_correlation,
-                    'passes_check': passes_check,
-                    'correlation_data': correlation_data
-                }
-                
-                if passes_check is not True:
+                if verdict['passes_check'] is False:
                     all_passed = False
+                elif verdict['passes_check'] is None and all_passed:
+                    all_passed = None
             
             results['all_passed'] = all_passed
             
@@ -8234,7 +8523,9 @@ def _slim_correlation_block(b):
     if cd.get("pool_size") is not None:
         out["pool_size"] = cd.get("pool_size")
     # Surface the pool metadata (local self-correlation).
-    for k in ("correlation_type", "full_os_pool_size", "ppac_ids_cached"):
+    for k in ("correlation_type", "full_os_pool_size", "ppac_ids_cached", "missing_ids", "no_pnl_ids",
+              "scope", "region_members", "members_in_scope", "members_by_universe",
+              "power_pool_only_excluded", "max_incl_power_pool", "unlisted_count"):
         if cd.get(k) is not None:
             out[k] = cd.get(k)
     return out
@@ -8658,6 +8949,10 @@ async def get_datafields(
     91k fields. Read the facets, then re-query with dataset_id / data_type /
     search / since.
 
+    TIME: without `dataset_id` the first query of a configuration can take ~7 minutes.
+    status='pending' means it goes on in the server: do other work, then repeat the
+    same call. With `dataset_id` the answer comes at once.
+
     COMPLETENESS: without `dataset_id`, results come from a window the platform
     caps at 10000 rows — for USA/TOP3000 that is 11% of the catalogue, and 267
     datasets return nothing. A capped result says so (`capped`, `warning`).
@@ -8704,8 +8999,10 @@ async def get_datafields(
     instrument_type = "EQUITY"
     theme = "false"
     try:
-        data = await brain_client.get_datafields(
+        data = await brain_client.get_datafields_joined(
             instrument_type, region, delay, universe, theme, dataset_id, data_type, search, filter_sharpe)
+        if data.get('status') == 'pending':
+            return data
         data = _filter_by_date(data, 'dateCreated', since)
         data = _filter_underutilized(data, underutilized)
         return _slim_datafields(data, limit=limit, offset=offset, sort=sort)
@@ -8904,7 +9201,10 @@ async def get_submission_status(alpha_id: str) -> Dict[str, Any]:
     Returns the tracked background-task state: status is one of QUEUED, RUNNING
     (with phase/attempts/polls progress), or a terminal status — SUCCESS,
     ALREADY_SUBMITTED, FAILED (with failed_checks), TIMEOUT, ERROR. The 'done'
-    field is true once the submission reached a terminal status.
+    field is true once the submission reached a terminal status. A recorded failure
+    is checked against the alpha's own record on every call, so SUCCESS here is
+    reliable; ERROR means the outcome is not known: do not submit again before the
+    alpha's record (stage, dateSubmitted) has been looked at.
 
     If the server was restarted and no in-memory record exists, it falls back to
     probing the platform (alpha stage / dateSubmitted) to tell whether the alpha
@@ -8984,7 +9284,8 @@ async def get_genius_ranking(season: Optional[str] = None, overrides: Optional[D
     (GM 220 / 60 / 2). Higher is better for operatorCount, fieldCount, communityActivity,
     maxSimulationStreak; lower for operatorAvg, fieldAvg. Quotas (GM min(75, 2%), master min(250, 8%),
     expert min(675, 20%) of users with >= base_alpha_count signals) are an estimate, not an API value.
-    The board (~17k users) is cached 6 h.
+    The board (~17k users) is cached 6 h. Fetching it takes minutes: status='pending' with a
+    progress count means it goes on in the background, call again.
 
     Args:
         season: quarter start "YYYY-MM-01" (default: the current quarter, US Eastern)
@@ -9460,6 +9761,12 @@ async def check_correlation(alpha_id: str, force_refresh: bool = False) -> Dict[
     check_power_pool_correlation for that (platform call, shares the same
     per-account correlation lock as the production check here).
 
+    The platform sometimes needs up to an hour. The check runs in the server: if it
+    is not ready in ~200 s this returns status='pending'. Do other work, then call
+    again with the same alpha to collect the answer; it is never lost and asking
+    again does not start a second check. Checks of several alphas queue up.
+    status='incomplete' means the self-correlation pool had gaps: not a pass.
+
     A finished production result is reused for 5 minutes, so re-asking is free.
     Pass force_refresh=true ONLY after something was submitted (that is what
     makes the cached number stale) — it re-queries and spends the account's
@@ -9491,10 +9798,9 @@ async def check_power_pool_correlation(alpha_id: str, threshold: float = 0.5,
 
     Rate limit: this tool SHARES one per-account slot with the
     production-correlation check, and that slot admits ONE check every 3
-    minutes across all agents/processes. If a production or power-pool check is
-    running, or finished less than 3 minutes ago, it returns
-    status='correlation_busy' with retry_after instead of queueing — retry
-    after that. Self-correlation is local and unaffected.
+    minutes across all agents/processes. A check that has to wait, or that the
+    platform has not answered in ~200 s, returns status='pending' and carries on in
+    the server: call again to collect it. Self-correlation is local and unaffected.
 
     Default threshold 0.5 matches the PPAC submission gate: a PPA whose
     power-pool correlation exceeds 0.5 is rejected (the platform sometimes
@@ -9525,14 +9831,16 @@ async def check_self_correlation(
     consume the platform correlation slot and is NOT rate limited — call it as
     often as you like.
 
-    The pool is your whole submitted-OS set for the target's market
-    configuration, Power Pool Alphas INCLUDED — they are your submitted alphas
-    like any other, and excluding them used to empty the pool (reporting a fake
-    max of 0.0) wherever every OS alpha happened to be a PPAC:
-      * correlation_type='self' (default) or 'all' -> whole OS pool.
+    The pool is what the platform itself uses: ALL your submitted alphas of the
+    target's REGION, in every universe (an EUR/TOP800 alpha is compared with your
+    EUR/TOP2500 ones too), SuperAlphas and decommissioned alphas included:
+      * correlation_type='self' (default) -> the platform's Self Correlation.
+        Alphas classified only as Power Pool (not Regular) are left out, as the
+        platform does; max_incl_power_pool shows the maximum with them.
+      * correlation_type='all' -> the same with every Power Pool Alpha.
       * correlation_type='powerpool' -> only Power Pool Alphas; a local
         approximation. The PPAC submission gate must be validated with
-        check_correlation(alpha_id, 'powerpool'), the platform's own number.
+        check_power_pool_correlation, the platform's own number.
 
     Args:
         alpha_id: Target alpha ID.
@@ -9542,10 +9850,12 @@ async def check_self_correlation(
 
     Returns:
         Dict with the local max self-correlation, pass/fail result, top
-        correlated OS alpha records, and pool metadata (pool_size,
-        full_os_pool_size, correlation_type). pool_size=0 means the pool was
-        empty — no OS alpha exists for this market configuration — so the 0.0
-        max is "nothing to compare against", not a low correlation.
+        correlated OS alpha records, and what was compared: scope (in words),
+        region_members (your submitted alphas in the region), members_in_scope,
+        members_by_universe, power_pool_only_excluded, pool_size (members whose
+        PnL was really compared). pool_size=0 means there was nothing to compare
+        against, so the 0.0 max is not a low correlation. status='incomplete'
+        means members are missing: not a pass, call again.
     """
     try:
         return _slim_check_correlation(await brain_client.check_self_correlation(
@@ -9572,7 +9882,7 @@ async def compute_mutual_correlation(
     Distinct from the other two correlation tools:
       * check_correlation      -> target vs the PRODUCTION pool.
       * check_self_correlation -> target vs your submitted-OS pool
-                                  (Self excl. Power Pool Alphas / Power Pool only).
+                                  of the whole region.
       * compute_mutual_correlation (this) -> the full NxN matrix AMONG the
                                   supplied alphas themselves.
 
@@ -11378,6 +11688,11 @@ async def get_api_traffic_status() -> Dict[str, Any]:
         'sim_quota': brain_client.sim_quota_status(include_stale=True),
         'rate_limits': brain_client.rate_limiter.snapshot(),
         'max_concurrency': brain_client._max_concurrency,
+        # threads_busy above in_flight, or old oldest_calls, is what a stall looks like.
+        'network': brain_client.transport.snapshot(),
+        'correlation_jobs': brain_client.corr_jobs.snapshot(),
+        'recent_writes': list(brain_client.recent_writes),
+        'background_tasks': {k: brain_client._bg_progress.get(k, '') for k in brain_client._bg_tasks},
         'auth_cached_for_seconds': round(
             max(0.0, brain_client._auth_validated_until - time.time()), 1
         ),
