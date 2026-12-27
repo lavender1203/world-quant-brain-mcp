@@ -50,15 +50,21 @@ MIN_HALF_RATIO = 0.40       # weaker half-sample Sharpe relative to the stronger
 MIN_RATIONALE_CHARS = 15
 REPORT_MAX_AGE_DAYS = 30
 
-# Windows with a calendar meaning; anything else must be argued in the rationale.
-WINDOW_LADDER = [5, 10, 22, 44, 66, 126, 252, 504, 1008, 1260]
-MEANINGFUL_WINDOWS = {1, 5, 10, 22, 66, 126, 252, 504, 1008, 1260}
+# Windows with a calendar meaning (user rule, 2026-12-27): day, week, month, quarter,
+# one to four years. Any other window fails unless it is explained and its test result
+# is written down (see window_evidence_key).
+MEANINGFUL_WINDOWS = {1, 5, 22, 66, 252, 504, 756, 1008}
+# Neighbours to simulate. The points between meaningful windows (10, 44, 126, 1260) only
+# test the surroundings: a better score there is no reason to choose them. 1 is left out:
+# a one-day mean, rank or z-score is no window at all.
+WINDOW_LADDER = [5, 10, 22, 44, 66, 126, 252, 504, 756, 1008, 1260]
 DECAY_LADDER = [0, 1, 2, 3, 4, 5, 6, 8, 10, 15, 20, 30]
 NEUTRALIZATIONS = ["MARKET", "SECTOR", "INDUSTRY", "SUBINDUSTRY", "STATISTICAL", "CROWDING",
                    "REVERSION_AND_MOMENTUM", "SLOW", "FAST", "SLOW_AND_FAST"]
 # Operators whose first positional number is a lookback window.
 _NON_WINDOW_TS = {"ts_step"}
 _WINDOW_FUNCS = {"kth_element", "days_from_last_change", "last_diff_value", "inst_tvr"}
+_WINDOW_ARG_NAMES = {"d", "days", "window", "lookback"}
 
 
 class ParseError(ValueError):
@@ -240,6 +246,8 @@ class Param:
     end: int
     context: str
     also: List[Tuple[int, int]] = field(default_factory=list)
+    lo: float = 0                  # kth_element needs k <= d, so each bounds the other
+    hi: float = math.inf
 
     @property
     def value(self) -> float:
@@ -251,15 +259,24 @@ def extract_params(src: str) -> List[Param]:
     found: List[Tuple[str, Node, Node]] = []
 
     def visit(n: Node, parent: Optional[Node]) -> None:
+        # Later positional numbers are options (lag, return type, factor), not windows.
+        first_num = next((i for i, a in enumerate(n.args) if i >= 1 and a.kind == "num"
+                          and (i >= len(n.arg_names) or n.arg_names[i] is None)), None)
+        kth_k = None               # kth_element(x, d, k): k counts days back as well
+        if n.kind == "call" and n.value == "kth_element":
+            kth_k = next((i for i, a in enumerate(n.args) if a.kind == "num" and (
+                n.arg_names[i] == "k" or (n.arg_names[i] is None and i == 2))), None)
         for i, a in enumerate(n.args):
             if a.kind == "num":
                 name = n.arg_names[i] if i < len(n.arg_names) else None
                 role = "constant"
                 if n.kind == "cmp":
                     role = "threshold"
-                elif n.kind == "call" and name is None:
+                elif n.kind == "call":
                     is_ts = n.value.startswith("ts_") and n.value not in _NON_WINDOW_TS
-                    if (is_ts or n.value in _WINDOW_FUNCS) and i >= 1:
+                    if (is_ts or n.value in _WINDOW_FUNCS) and (i == first_num or name in _WINDOW_ARG_NAMES):
+                        role = "window"
+                    elif i == kth_k and float(a.value) != 1:      # k=1 is just "latest value"
                         role = "window"
                 if role == "constant" and float(a.value) in (0.0, 1.0):
                     continue
@@ -282,6 +299,15 @@ def extract_params(src: str) -> List[Param]:
             index[tag].also.append((node.start, node.end))
             continue
         index[tag] = Param(f"p{len(params)}", role, node.value, node.start, node.end, context)
+        if role == "window" and parent.kind == "call" and parent.value == "kth_element":
+            nums = [(name == "k" or i == 2 and name is None, a)
+                    for i, (a, name) in enumerate(zip(parent.args, parent.arg_names)) if a.kind == "num"]
+            is_k = next(k for k, a in nums if a is node)
+            for k, a in nums:
+                if is_k and not k:
+                    index[tag].hi = float(a.value)
+                elif k and not is_k:
+                    index[tag].lo = float(a.value)
         params.append(index[tag])
     return params
 
@@ -318,9 +344,8 @@ def _neighbours(p: Param) -> List[Tuple[str, str]]:
                 if 0 < q < 1:
                     out.append((tier, _fmt(q)))
     elif p.role == "window":
-        iv = int(v)
-        lower = [w for w in WINDOW_LADDER if w < iv]
-        upper = [w for w in WINDOW_LADDER if w > iv]
+        lower = [w for w in WINDOW_LADDER if p.lo <= w < v]
+        upper = [w for w in WINDOW_LADDER if v < w <= p.hi]
         if lower:
             out.append(("medium", str(lower[-1])))
         if upper:
@@ -509,8 +534,19 @@ def _sh(results: Dict[str, Dict[str, Any]], vid: str) -> Optional[float]:
     return r.get("sharpe")
 
 
+def off_ladder_windows(code: str) -> List[Param]:
+    return [p for p in extract_params(code) if p.role == "window" and p.value not in MEANINGFUL_WINDOWS]
+
+
+def window_evidence_key(p: Param) -> str:
+    """Rationale key for the measured results that support an unusual window."""
+    return f"{p.key}_evidence"
+
+
 def required_rationale_keys(code: str) -> List[str]:
-    return [p.key for p in extract_params(code)] + ["decay", "truncation", "neutralization", "maxTrade"]
+    return ([p.key for p in extract_params(code)]
+            + [window_evidence_key(p) for p in off_ladder_windows(code)]
+            + ["decay", "truncation", "neutralization", "maxTrade"])
 
 
 def judge(
@@ -648,9 +684,27 @@ def judge(
                if len(str(rationale.get(k) or "").strip()) < MIN_RATIONALE_CHARS]
     rule("every_number_justified", not missing,
          f"missing or too short (<{MIN_RATIONALE_CHARS} chars): {missing or 'none'}")
-    for p in extract_params(code):
-        if p.role == "window" and int(p.value) not in MEANINGFUL_WINDOWS:
-            warnings.append(f"{p.key}: window {p.text} has no calendar meaning; rationale must argue it")
+
+    # An unusual window needs an explanation, written test numbers, and the measured
+    # Sharpe of the meaningful windows on both sides of it.
+    unproven, unmeasured = [], []
+    for p in off_ladder_windows(code):
+        why = str(rationale.get(p.key) or "").strip()
+        proof = str(rationale.get(window_evidence_key(p)) or "").strip()
+        lacks = []
+        if len(why) < MIN_RATIONALE_CHARS:
+            lacks.append(f"explanation in {p.key}")
+        if len(proof) < MIN_RATIONALE_CHARS or not re.search(r"\d+\.\d+", proof):
+            lacks.append(f"measured numbers in {window_evidence_key(p)}")
+        if lacks:
+            unproven.append(f"{p.key}: window {p.text} lacks {' and '.join(lacks)}")
+        tested = [w for w in WINDOW_LADDER if w in MEANINGFUL_WINDOWS and p.lo <= w <= p.hi]
+        sides = [w for w in tested if w < p.value][-1:] + [w for w in tested if w > p.value][:1]
+        unmeasured += [f"{p.key}={lit}" for lit in sides if _sh(results, f"{p.key}={lit}") is None]
+        warnings.append(f"{p.key}: window {p.text} has no calendar meaning; check the written evidence by hand")
+    rule("windows_meaningful", False if unproven else (None if unmeasured else True),
+         f"allowed {sorted(MEANINGFUL_WINDOWS)}; unproven {unproven or 'none'}; "
+         f"adjacent windows not measured {unmeasured or 'none'}")
 
     table = []
     for p in extract_params(code):

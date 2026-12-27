@@ -36,7 +36,7 @@ GOOD_PNL = {"yearly": {"2021": 1.1, "2022": 2.6, "2023": 3.0}, "half1": 1.8, "ha
 
 
 def rationale(code):
-    return {k: "a reason long enough to count" for k in aa.required_rationale_keys(code)}
+    return {k: "a reason long enough, Sharpe 1.80 against 1.72" for k in aa.required_rationale_keys(code)}
 
 
 def run_judge(code, base, results, own_pc=0.5, neighbour_pc=None, pnl=GOOD_PNL, settings=SET, gate=1.58, why=None, check_pc=True):
@@ -158,8 +158,62 @@ def test_rules():
     check("missing reason fails", "every_number_justified" in run_judge(code, 1.85, res, why={})["failed"])
     short = dict(rationale(code), p0="ok")
     check("one-word reason fails", "every_number_justified" in run_judge(code, 1.85, res, why=short)["failed"])
-    out = run_judge("rank(ts_mean(x, 44)) >= 0.8", 1.85, fill("rank(ts_mean(x, 44)) >= 0.8", 1.8, leg_flip=0.1))
-    check("off-ladder window is flagged", any("window 44" in w for w in out["warnings"]), out["warnings"])
+
+
+def test_windows():
+    print("\n[4b] only meaningful windows pass without proof")
+    check("the user's windows", aa.MEANINGFUL_WINDOWS == {1, 5, 22, 66, 252, 504, 756, 1008}, aa.MEANINGFUL_WINDOWS)
+    check("every meaningful window but 1 is on the test ladder", aa.MEANINGFUL_WINDOWS - {1} <= set(aa.WINDOW_LADDER), aa.WINDOW_LADDER)
+    check("test-only points are not meaningful", not {10, 44, 126, 1260} & aa.MEANINGFUL_WINDOWS)
+    check("medium limit is unchanged", aa.MEDIUM_SHARPE_RATIO == 0.85)
+    for w in list(range(2, 1400)):      # the demanded evidence must always be among the variants
+        code = f"ts_mean(x, {w})"
+        r = run_judge(code, 1.85, fill(code, 1.8))["rules"]["windows_meaningful"]
+        if r["pass"] is not True:
+            check(f"window {w}: evidence can be supplied", False, r)
+
+    def go(w, why=None, drop=(), arg="{}"):
+        code = f"rank(ts_mean(x, {arg.format(w)})) >= 0.8"
+        res = {k: v for k, v in fill(code, 1.8, leg_flip=0.1).items() if k not in drop}
+        return run_judge(code, 1.85, res, why=dict(rationale(code), **(why or {})))
+
+    for w in (1, 5, 22, 66, 252, 504, 756, 1008):
+        out = go(w)
+        check(f"window {w} passes", out["verdict"] == "PASS" and not any("window" in x for x in out["warnings"]), out["failed"])
+    for w in (2, 10, 20, 44, 60, 120, 126, 250, 1260, 2000):
+        out = go(w, {"p0": "", "p0_evidence": ""})
+        check(f"window {w} without proof FAILS", out["verdict"] == "FAIL" and "windows_meaningful" in out["failed"], out["failed"])
+    check("explanation alone is not enough", "windows_meaningful" in go(126, {"p0_evidence": ""})["failed"])
+    check("numbers alone are not enough", "windows_meaningful" in go(126, {"p0": ""})["failed"])
+    check("evidence without a result is not enough",
+          "windows_meaningful" in go(126, {"p0_evidence": "it was tested and is clearly better"})["failed"])
+    check("explained and tested window passes", go(126)["verdict"] == "PASS", go(126)["rules"]["windows_meaningful"])
+    check("it still asks for a human look", any("window 126" in w for w in go(126)["warnings"]))
+    out = go(126, drop=("p0=66",))
+    check("unmeasured adjacent window is INCOMPLETE", out["verdict"] == "INCOMPLETE" and "windows_meaningful" in out["unknown"], out["unknown"])
+    check("evidence key is listed up front", "p0_evidence" in aa.required_rationale_keys("ts_mean(x, 126)")
+          and "p0_evidence" not in aa.required_rationale_keys("ts_mean(x, 66)"))
+    check("named window cannot slip through", "windows_meaningful" in go(126, {"p0_evidence": ""}, arg="d={}")["failed"])
+    check("fractional window is not rounded to a good one", "windows_meaningful" in go("22.5", {"p0_evidence": ""})["failed"])
+
+    roles = lambda src: [(p.role, p.text) for p in aa.extract_params(src)]
+    check("regression options are not windows", roles("ts_regression(y, x, 252, 0, 2)") == [("window", "252"), ("constant", "2")],
+          roles("ts_regression(y, x, 252, 0, 2)"))
+    check("decay factor is not a window", roles("ts_decay_exp_window(x, 22, 0.5)") == [("window", "22"), ("constant", "0.5")],
+          roles("ts_decay_exp_window(x, 22, 0.5)"))
+    k = "rank(kth_element(x, 504, k=126)) >= 0.8"
+    check("k of kth_element is a window, named or not", roles("kth_element(x, 504, k=126)") == roles("kth_element(x, 504, 126)")
+          == [("window", "504"), ("window", "126")], roles("kth_element(x, 504, 126)"))
+    out = run_judge(k, 1.85, fill(k, 1.8, leg_flip=0.1), why=dict(rationale(k), p1_evidence=""))
+    check("k=126 without proof FAILS", "windows_meaningful" in out["failed"], out["rules"]["windows_meaningful"])
+    out = run_judge(k, 1.85, fill(k, 1.8, leg_flip=0.1))
+    check("k=126 with proof passes", out["verdict"] == "PASS", out["rules"]["windows_meaningful"])
+    check("k=22 needs no proof", not aa.off_ladder_windows("kth_element(x, 66, k=22)"))
+    check("k=1 stays a plain option", roles("kth_element(x, 66, k=1)") == [("window", "66")], roles("kth_element(x, 66, k=1)"))
+    vids = {v.vid for v in aa.build_variants("kth_element(x, 66, k=44)", SET) if v.group in ("p0", "p1")}
+    check("k never exceeds the window in a variant", vids == {"p0=44", "p0=126", "p0=252", "p1=22", "p1=10", "p1=66"}, vids)
+    check("k of other operators is left alone", roles("ts_moment(x, 22, k=3)") == [("window", "22"), ("constant", "3")])
+    check("nested windows are each found", roles("ts_mean(ts_backfill(x, 66), 10)") == [("window", "66"), ("window", "10")])
 
 
 def test_pnl():
@@ -245,6 +299,7 @@ if __name__ == "__main__":
     test_variants()
     test_calibration()
     test_rules()
+    test_windows()
     test_pnl()
     asyncio.run(test_pool_gate())
     print(f"\n{'ALL PASSED' if not FAIL else 'FAILED: ' + json.dumps(FAIL, ensure_ascii=False)}")
