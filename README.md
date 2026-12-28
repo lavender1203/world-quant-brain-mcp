@@ -545,6 +545,8 @@ scope="alphas"      # 刷新指定 alpha_ids 的详情与 PnL
 | 删 | `osmosis_set_points({"ID": null})`（平台拒绝 0，清点数要发 null） | `withdraw_spc_submissions`（平台没有 DELETE：权重设 0 即停用） |
 | 清空 | `osmosis_clear_points`（指定 alpha / 整个 scope / `all_scopes=true` 全部） | `clear_spc_submissions`（所有权重 >0 的提交设为 0） |
 
+只改标签用 `set_alpha_tags("ID", add=[...], remove=[...])`：默认 dry_run，只发送 `tags`，写后回读；可以移除 `PowerPoolSelected`，新增它仍要过 Power Pool 门槛。
+
 点数每周日 23:59（美东）锁定，从 8 天后的周一开始生效。离线测试：`test_osmosis_spc.py`。
 
 ## 四、在 Claude Code 中配置使用

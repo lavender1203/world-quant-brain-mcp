@@ -9537,6 +9537,26 @@ async def osmosis_scale_scope(region: str, delay: int = 1, dry_run: bool = True)
         return {"error": f"An unexpected error occurred: {str(e)}"}
 
 @mcp.tool()
+async def set_alpha_tags(alpha_id: str, add: Optional[List[str]] = None, remove: Optional[List[str]] = None,
+                         dry_run: bool = True) -> Dict[str, Any]:
+    """
+    Add or remove tags on one alpha and change nothing else (name, color and descriptions are not sent).
+    Tags that are not named are kept. Use this, not set_alpha_properties, for tag-only changes; it is
+    also the only tool that can remove PowerPoolSelected. Adding PowerPoolSelected still has to pass the
+    Power Pool gate, otherwise nothing is changed. The write is read back and verified.
+
+    Args:
+        alpha_id: The alpha to change
+        add: Tags to add
+        remove: Tags to remove
+        dry_run: Default True = only return the tags before and after; pass False to write
+    """
+    try:
+        return await _osm().set_tags(alpha_id, add, remove, dry_run)
+    except Exception as e:
+        return {"error": f"An unexpected error occurred: {str(e)}"}
+
+@mcp.tool()
 async def get_spc_submission(submission_id: str) -> Dict[str, Any]:
     """SPC (query): one submission by id (searched through every page of the user's submissions)."""
     try:

@@ -94,7 +94,7 @@ class FakeClient:
         path = url[len(self.base_url):]
         self.patches.append((path, json))
         if path.startswith("/alphas/"):
-            self.alphas[path.split("/")[2]]["osmosisPoints"] = json["osmosisPoints"]
+            self.alphas[path.split("/")[2]].update(json)
         else:
             sid = path.rsplit("/", 1)[1]
             for s in self.spc:
@@ -154,3 +154,63 @@ def test_spc_get_withdraw_clear():
     assert [c["id"] for c in plan["changes"]] == ["s1", "s3"] and not fc.patches
     res = run(cl.spc_withdraw(["s1"], dry_run=False))
     assert res["applied"][0]["ok"] and fc.spc[0]["weight"] == 0
+
+
+class TagClient(FakeClient):
+    PP_TAG = "PowerPoolSelected"
+    gate_ok, lose_write = True, False
+
+    async def get_alpha_details(self, alpha_id, force_refresh=False):
+        assert force_refresh
+        return dict(self.alphas[alpha_id], id=alpha_id)
+
+    async def _apply_powerpool_tag_policy(self, alpha_id, tags):
+        return (tags, {"action": "added"}) if self.gate_ok else ([t for t in tags if t != self.PP_TAG], {"action": "rejected"})
+
+    async def _request(self, method, url, json=None, **kw):
+        if self.lose_write:
+            self.patches.append((url, json))
+            return FakeResp(200, {})
+        return await super()._request(method, url, json=json, **kw)
+
+
+def _tags(*tags):
+    fc = TagClient({"A": {"tags": list(tags), "name": "n", "settings": {"region": "USA", "delay": 1}}})
+    return fc, M.OsmosisSpcClient(fc)
+
+
+def test_set_tags_dry_run_is_default():
+    fc, cl = _tags("x", "PowerPoolSelected")
+    res = run(cl.set_tags("A", remove=["PowerPoolSelected"]))
+    assert res["dry_run"] and res["after"] == ["x"] and not fc.patches and not fc.recent_writes
+
+
+def test_set_tags_sends_only_tags_and_keeps_the_others():
+    fc, cl = _tags("x", "PowerPoolSelected")
+    res = run(cl.set_tags("A", add=["y"], remove=["PowerPoolSelected"], dry_run=False))
+    assert res["ok"] and res["verified"] == ["x", "y"]
+    assert fc.patches == [("/alphas/A", {"tags": ["x", "y"]})] and fc.alphas["A"]["name"] == "n"
+
+
+def test_set_tags_gate_refusal_changes_nothing():
+    fc, cl = _tags("x")
+    fc.gate_ok = False
+    res = run(cl.set_tags("A", add=["PowerPoolSelected"], remove=["x"], dry_run=False))
+    assert not res["ok"] and res["error"] and not fc.patches
+    fc.gate_ok = True
+    assert run(cl.set_tags("A", add=["PowerPoolSelected"], dry_run=False))["ok"]
+
+
+def test_set_tags_reports_a_write_that_did_not_stick_and_noop():
+    fc, cl = _tags("x")
+    fc.lose_write = True
+    assert run(cl.set_tags("A", remove=["x"], dry_run=False))["error"]
+    n = len(fc.patches)
+    assert run(cl.set_tags("A", add=["x"], dry_run=False))["ok"] and len(fc.patches) == n
+
+
+def test_set_tags_bad_input():
+    fc, cl = _tags("x")
+    for kw in ({}, {"add": [""]}, {"add": ["x"], "remove": ["x"]}):
+        assert run(cl.set_tags("A", dry_run=False, **kw))["error"]
+    assert not fc.patches

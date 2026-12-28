@@ -325,6 +325,55 @@ class OsmosisSpcClient:
         res["before_total"] = sum(pts.values())
         return res
 
+    # ------------------------------------------------------------ tags only
+
+    async def set_tags(self, alpha_id: str, add: Optional[List[str]] = None, remove: Optional[List[str]] = None,
+                       dry_run: bool = True) -> Dict[str, Any]:
+        """Add / remove tags on one alpha. The PATCH holds only `tags`: name, color and descriptions stay as they are.
+
+        Tags not named are kept. Adding PowerPoolSelected passes the server's Power Pool gate; a refusal
+        stops the whole change. Removing it is allowed here because the caller names it. Verified by reading back.
+        """
+        add, remove = list(dict.fromkeys(add or [])), list(dict.fromkeys(remove or []))
+        if not add and not remove:
+            return {"error": "give at least one tag in add or remove"}
+        if any(not isinstance(t, str) or not t.strip() for t in add + remove):
+            return {"error": "tags must be non-empty strings"}
+        if set(add) & set(remove):
+            return {"error": f"in both add and remove: {sorted(set(add) & set(remove))}"}
+        path = f"/alphas/{alpha_id}"
+        before = list((await self._get(path, f"alpha {alpha_id}")).get("tags") or [])
+        after = [t for t in before if t not in remove] + [t for t in add if t not in before]
+        result: Dict[str, Any] = {"alpha_id": alpha_id, "dry_run": dry_run, "before": before, "after": after}
+        pp = self.c.PP_TAG
+        if pp in add and pp not in before:
+            allowed, gate = await self.c._apply_powerpool_tag_policy(alpha_id, after)
+            if gate:
+                result["powerpool_gate"] = gate
+            if pp not in allowed:
+                return dict(result, after=before, ok=False, error=f"{pp} refused by the Power Pool gate; nothing was changed")
+        if after == before:
+            return dict(result, ok=True, note="already as requested")
+        if dry_run:
+            return result
+        record = {"write": "tags", "alpha_id": alpha_id, "before": before, "after": after, "started_at": time.time(), "state": "running"}
+        self.c.recent_writes.append(record)
+        try:
+            status, resp = await self._patch(path, {"tags": after}, f"tags {alpha_id}")
+            try:
+                # Also replaces the stored copy, which would show the old tags for up to 7 days.
+                live = list((await self.c.get_alpha_details(alpha_id, force_refresh=True)).get("tags") or [])
+            except Exception as e:
+                record["state"] = "unverified"
+                return dict(result, http=status, ok=False, error=f"the write may have happened; read-back failed: {e}")
+        except BaseException as e:
+            record["state"] = f"interrupted: {type(e).__name__}: {e}"
+            raise
+        ok = sorted(live) == sorted(after) and (status == 0 or status < 300)
+        record.update(state="done" if ok else "incomplete", finished_at=time.time())
+        out = dict(result, http=status, verified=live, ok=ok)
+        return out if ok else dict(out, error=f"tags are not as requested after the write (http {status})", response=resp)
+
     # ------------------------------------------------------------ SPC
 
     async def spc_list_all(self) -> List[Dict[str, Any]]:
